@@ -1,0 +1,52 @@
+[package]
+name = "cairn"
+version = "1.0.0"
+edition = "2024"
+description = "A serverless JSON document database on Vercel, stored in a private GitHub repository"
+license = "MIT"
+publish = false
+default-run = "main"
+
+[lib]
+name = "cairn"
+path = "src/lib.rs"
+
+# The Vercel Rust runtime turns every [[bin]] under api/ into a function.
+# Cairn ships exactly one: vercel.json rewrites every path to /api/main.
+[[bin]]
+name = "main"
+path = "api/main.rs"
+
+[dependencies]
+vercel_runtime = { version = "2.4", features = ["axum"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query", "tokio", "http1"] }
+tower = "0.5"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+async-trait = "0.1"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2.6"
+hex = "0.4"
+base64 = "0.22"
+getrandom = "0.2"
+lru = "0.12"
+form_urlencoded = "1.2"
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
+jsonwebtoken = "9"
+
+[dev-dependencies]
+wiremock = "0.6"
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "test-util"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3
+strip = true

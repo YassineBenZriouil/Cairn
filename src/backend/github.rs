@@ -480,7 +480,6 @@ impl GitHubBackend {
         }
     }
 
-    /// Walk from a root contents listing down to `dir` through sha-addressed trees.
     /// Walk from a root listing (contents API) down to `dir`. `rev` names the same
     /// root for git: `refs/heads/<branch>` or a commit oid.
     async fn descend(

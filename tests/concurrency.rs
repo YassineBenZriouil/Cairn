@@ -604,7 +604,13 @@ async fn exhausted_retries_answer_503_write_contention_and_write_nothing() {
         );
         assert_eq!(r.code(), "write_contention", "{method} {uri}");
         assert_eq!(r.header("retry-after").as_deref(), Some("1"));
-        assert_eq!(t.backend.calls(BOp::Snapshot), ATTEMPTS as u64);
+        // Record writes take one last look for a commit that landed unseen.
+        let final_look = u64::from(!uri.ends_with("/_keys"));
+        assert_eq!(
+            t.backend.calls(BOp::Snapshot),
+            ATTEMPTS as u64 + final_look,
+            "{method} {uri}"
+        );
         assert_eq!(t.backend.calls(BOp::Commit), ATTEMPTS as u64);
         assert_eq!(t.backend.raw_files("apps/shop"), files, "{method} {uri}");
         assert_eq!(t.backend.commit_count("apps/shop"), commits);
@@ -1285,4 +1291,53 @@ async fn a_collection_delete_that_fails_midway_continues_when_repeated() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     assert_eq!(r.body["data"]["recordsDeleted"], 1500);
     assert_eq!(left(&t), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_that_landed_on_the_last_attempt_is_not_reported_as_failed() {
+    // One attempt only: no later attempt is left to notice the landed commit.
+    let (t, hooked) = harness(1);
+    let key = t.create_app("shop").await;
+    let lose_next_response =
+        || hooked.before_next_commit(|mem, branch, changes| mem.external_commit(branch, changes));
+
+    // Lands, then reported as a conflict: not 503 write_contention.
+    lose_next_response();
+    let r = t
+        .post("/v1/shop/notes", &key, json!({ "text": "hi" }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let id = r.body["data"]["id"].as_str().unwrap().to_string();
+
+    // Lands, then reported as a network failure: not 503 upstream_unavailable.
+    hooked.before_next_commit(|mem, branch, changes| {
+        mem.external_commit(branch, changes);
+        mem.inject_fault(
+            BOp::Commit,
+            BackendError::Unavailable("connection reset".into()),
+        );
+    });
+    let r = t
+        .patch(
+            &format!("/v1/shop/notes/{id}"),
+            &key,
+            json!({ "done": true }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["version"], 2, "applied once");
+
+    // Deletes leave no write id: a target that is gone counts as landed.
+    lose_next_response();
+    let r = t.delete(&format!("/v1/shop/notes/{id}"), &key).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    // Control: a failure that did not land is still reported.
+    t.backend
+        .inject_fault(BOp::Commit, BackendError::Unavailable("down".into()));
+    let r = t
+        .post("/v1/shop/notes", &key, json!({ "text": "lost" }))
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    assert_eq!(r.code(), "upstream_unavailable");
 }

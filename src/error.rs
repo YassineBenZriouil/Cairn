@@ -166,7 +166,7 @@ impl From<BackendError> for ApiError {
                 Self::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "collection_too_large",
-                    "This collection holds more records than the storage backend can list (100,000)",
+                    "This collection holds more records than the storage backend can list",
                 )
             }
             BackendError::Invalid(msg) => {

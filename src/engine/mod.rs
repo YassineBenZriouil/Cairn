@@ -733,12 +733,11 @@ impl Store {
         Err(ApiError::write_contention())
     }
 
-    /// Delete a collection: every record and its configuration, in one commit.
-    /// Returns how many records were deleted.
     /// Delete a collection: its records, then its schema. Up to [`DELETE_CHUNK`] records
     /// go per commit, each commit through the compare-and-swap loop, so a large
     /// collection never needs one oversized commit. If a request fails midway, every
     /// commit made so far stands and repeating the request continues the delete.
+    /// Returns how many records this request deleted.
     pub async fn delete_collection(
         &self,
         app: &str,
@@ -1124,13 +1123,37 @@ impl Store {
                 .await
             {
                 Ok(_) => return Ok(outcomes),
-                Err(e) => {
-                    previous = Some(outcomes);
-                    self.after_failed_commit(app, e, attempt).await?
-                }
+                Err(e) => match self.after_failed_commit(app, e, attempt).await {
+                    Ok(()) => previous = Some(outcomes),
+                    // A commit reported as failed for good may still have landed (its
+                    // response was lost): look once more before answering an error.
+                    Err(err) => {
+                        if err.code != "app_not_found"
+                            && self.landed_anyway(app, &paths, &ops, &write_id).await
+                        {
+                            return Ok(outcomes);
+                        }
+                        return Err(err);
+                    }
+                },
             }
         }
         Err(ApiError::write_contention())
+    }
+
+    /// Whether the transaction `write_id` is on the branch after all: one of its
+    /// records carries the write id, or, for deletes only, every target is gone. Any
+    /// error while looking counts as "not landed".
+    async fn landed_anyway(&self, app: &str, paths: &[String], ops: &[Op], write_id: &str) -> bool {
+        let Ok((snap, _)) = self.snapshot_app(app, paths).await else {
+            return false;
+        };
+        carries_write_id(&snap.files, write_id)
+            || (ops.iter().all(|op| matches!(op, Op::Delete { .. }))
+                && paths
+                    .iter()
+                    .filter(|p| *p != APP_DOC)
+                    .all(|p| snap.files.get(p).is_none_or(Option::is_none)))
     }
 
     /// Apply operations to a snapshot in memory. Returns outcomes and the net file changes.

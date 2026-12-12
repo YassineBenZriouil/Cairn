@@ -127,7 +127,6 @@ pub fn from_env() -> Result<Env, String> {
     from_lookup(|k| std::env::var(k).ok())
 }
 
-/// Parse configuration from any key lookup (the environment in production, a map in tests).
 /// `apps/`, `cairn/apps/`: non-empty segments of `[A-Za-z0-9_-]`, each ending in `/`.
 fn valid_branch_prefix(prefix: &str) -> bool {
     prefix.strip_suffix('/').is_some_and(|p| {
@@ -149,6 +148,7 @@ fn default_graphql_url(api: &str) -> String {
     }
 }
 
+/// Parse configuration from any key lookup (the environment in production, a map in tests).
 pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Env, String> {
     let var = |k: &str| {
         get(k)

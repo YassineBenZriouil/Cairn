@@ -382,6 +382,14 @@ impl GitHubBackend {
             }
             StatusCode::NOT_FOUND => {
                 self.conditional.lock().unwrap().pop(&cache_key);
+                // A missing ref (branch or commit) is a 404 "No commit found for the
+                // ref ..."; a missing path is a plain 404.
+                if message_of(&resp.body)
+                    .to_ascii_lowercase()
+                    .contains("no commit found for the ref")
+                {
+                    return Err(BackendError::NotFound(format!("ref in {path}")));
+                }
                 Ok(None)
             }
             s if s.is_success() => {
@@ -468,6 +476,28 @@ impl GitHubBackend {
             s if s.is_success() => decode_content(&resp.body).map(Some),
             s => Err(map_status(s, &resp.headers, &resp.body, "blob")),
         }
+    }
+
+    /// Walk from a root contents listing down to `dir` through sha-addressed trees.
+    async fn descend(&self, root: &Value, dir: &str) -> BackendResult<Option<Vec<Entry>>> {
+        let mut entries: Arc<Vec<Entry>> = Arc::new(
+            root.as_array()
+                .map(|a| a.iter().filter_map(parse_contents_entry).collect())
+                .unwrap_or_default(),
+        );
+        if dir.is_empty() {
+            return Ok(Some((*entries).clone()));
+        }
+        for segment in dir.split('/') {
+            let Some(next) = entries
+                .iter()
+                .find(|e| e.name == segment && e.kind == EntryKind::Dir)
+            else {
+                return Ok(None);
+            };
+            entries = self.tree(&next.oid.clone()).await?;
+        }
+        Ok(Some((*entries).clone()))
     }
 
     fn cache_blob(&self, oid: &str, text: &str) {
@@ -743,30 +773,26 @@ impl Backend for GitHubBackend {
         // The root listing is small and revalidated with a conditional request;
         // every level below it is reached through immutable, sha-addressed trees.
         let key = format!("{branch}\0/");
-        let Some(root) = self
+        match self
             .conditional_get(key, &self.contents_path(branch, ""), freshness)
             .await?
-        else {
-            return Ok(None);
-        };
-        let mut entries: Arc<Vec<Entry>> = Arc::new(
-            root.as_array()
-                .map(|a| a.iter().filter_map(parse_contents_entry).collect())
-                .unwrap_or_default(),
-        );
-        if dir.is_empty() {
-            return Ok(Some((*entries).clone()));
+        {
+            Some(root) => self.descend(&root, dir).await,
+            None => Ok(None),
         }
-        for segment in dir.split('/') {
-            let Some(next) = entries
-                .iter()
-                .find(|e| e.name == segment && e.kind == EntryKind::Dir)
-            else {
-                return Ok(None);
-            };
-            entries = self.tree(&next.oid.clone()).await?;
+    }
+
+    async fn list_dir_at(&self, commit: &str, dir: &str) -> BackendResult<Option<Vec<Entry>>> {
+        // A commit's root listing never changes, so once fetched it is never revalidated.
+        let key = format!("{commit}\0/");
+        let forever = Freshness::MaxAge(Duration::MAX);
+        match self
+            .conditional_get(key, &self.contents_path(commit, ""), forever)
+            .await?
+        {
+            Some(root) => self.descend(&root, dir).await,
+            None => Ok(None),
         }
-        Ok(Some((*entries).clone()))
     }
 
     async fn read_blobs(&self, oids: &[Oid]) -> BackendResult<HashMap<Oid, String>> {

@@ -373,6 +373,20 @@ impl Backend for MemoryBackend {
         Ok(Self::dir_listing(&b.head().files, dir))
     }
 
+    async fn list_dir_at(&self, commit: &str, dir: &str) -> BackendResult<Option<Vec<Entry>>> {
+        // Same fault-injection point as `list_dir`: both are "list a directory".
+        self.enter(Op::ListDir).await?;
+        let st = self.state.lock().unwrap();
+        let files = st
+            .branches
+            .values()
+            .flat_map(|b| b.commits.iter())
+            .find(|c| c.oid == commit)
+            .map(|c| c.files.clone())
+            .ok_or_else(|| BackendError::NotFound(format!("commit {commit}")))?;
+        Ok(Self::dir_listing(&files, dir))
+    }
+
     async fn read_blobs(&self, oids: &[Oid]) -> BackendResult<HashMap<Oid, String>> {
         self.enter(Op::ReadBlobs).await?;
         let st = self.state.lock().unwrap();

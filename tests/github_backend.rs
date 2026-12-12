@@ -1350,3 +1350,81 @@ async fn history_lists_the_commits_that_touched_a_path() {
     assert_eq!(h[0].timestamp, "2026-12-12T10:00:00Z");
     assert_eq!(h[1].oid, sha("1"));
 }
+
+#[tokio::test]
+async fn a_missing_branch_is_not_found_not_an_absent_file() {
+    // GitHub answers a ref that does not exist with 404 "No commit found for the ref",
+    // and a path that does not exist with a plain 404 "Not Found".
+    let (server, gh) = github().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/contents/_app.json")))
+        .and(query_param("ref", "apps/ghost"))
+        .respond_with(github_error(
+            404,
+            "No commit found for the ref apps/ghost",
+            "repos/contents#get-repository-content",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/contents/")))
+        .and(query_param("ref", "apps/ghost"))
+        .respond_with(github_error(
+            404,
+            "No commit found for the ref apps/ghost",
+            "repos/contents#get-repository-content",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let file = gh
+        .read_file("apps/ghost", "_app.json", Freshness::Latest)
+        .await;
+    assert!(matches!(file, Err(BackendError::NotFound(_))), "{file:?}");
+    let dir = gh.list_dir("apps/ghost", "users", Freshness::Latest).await;
+    assert!(matches!(dir, Err(BackendError::NotFound(_))), "{dir:?}");
+}
+
+#[tokio::test]
+async fn list_dir_at_reads_one_commit_and_never_revalidates_it() {
+    let (server, gh) = github().await;
+    let users = sha("users-tree");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/contents/")))
+        .and(query_param("ref", HEAD))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", "\"root-at-head\"")
+                .set_body_json(json!([
+                    listing_entry("_app.json", &sha("app"), "file"),
+                    listing_entry("users", &users, "dir"),
+                ])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/trees/{users}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": users,
+            "url": format!("{API}/git/trees/{users}"),
+            "tree": [tree_entry("ada.json", &sha("ada"), "blob")],
+            "truncated": false,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for _ in 0..3 {
+        let listing = gh.list_dir_at(HEAD, "users").await.unwrap().unwrap();
+        assert_eq!(
+            listing,
+            vec![Entry {
+                name: "ada.json".into(),
+                oid: sha("ada"),
+                kind: EntryKind::File,
+            }]
+        );
+    }
+    assert_eq!(gh.list_dir_at(HEAD, "orders").await.unwrap(), None);
+}

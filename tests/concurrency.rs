@@ -122,6 +122,10 @@ impl Backend for Hooked {
         self.inner.list_dir(branch, dir, freshness).await
     }
 
+    async fn list_dir_at(&self, commit: &str, dir: &str) -> BackendResult<Option<Vec<Entry>>> {
+        self.inner.list_dir_at(commit, dir).await
+    }
+
     async fn read_blobs(&self, oids: &[Oid]) -> BackendResult<HashMap<Oid, String>> {
         self.inner.read_blobs(oids).await
     }
@@ -215,6 +219,7 @@ fn edited(text: &str, fields: Value) -> String {
 /// The bytes another writer stores when it creates `id` with `data`.
 fn created_elsewhere(id: &str, data: Value) -> String {
     RecordFile {
+        write_id: None,
         id: id.into(),
         version: 1,
         created_at: "2026-06-01T12:00:00.000Z".into(),
@@ -815,7 +820,7 @@ async fn backend_failures_at_every_stage_map_to_documented_errors_and_change_not
             "PUT",
             "/v1/shop/c/x",
             Some(json!({ "v": 2 })),
-            "not_found",
+            "app_not_found",
         ),
     ];
     for (op, method, uri, body, code) in gone {
@@ -1056,4 +1061,155 @@ async fn concurrent_key_creation_keeps_every_key() {
             "every issued key was kept"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn conditional_writes_deletes_and_key_creation_replay_as_success_after_a_lost_response() {
+    let (t, hooked) = harness(6);
+    let key = t.create_app("shop").await;
+    let lose_next_response =
+        || hooked.before_next_commit(|mem, branch, changes| mem.external_commit(branch, changes));
+    let r = t.put("/v1/shop/c/x", &key, json!({ "n": 1 })).await;
+    let etag = r.header("etag").unwrap();
+
+    // PUT with If-Match: the landed write changed the etag, which must not turn the
+    // replay into a 412.
+    let commits = t.backend.commit_count("apps/shop");
+    lose_next_response();
+    let r = t
+        .req(
+            "PUT",
+            "/v1/shop/c/x",
+            Some(&key),
+            Some(json!({ "n": 2 })),
+            &[("if-match", &etag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["version"], 2, "applied once");
+    assert_eq!(t.backend.commit_count("apps/shop"), commits + 1);
+    let etag = r.header("etag").unwrap();
+
+    // PATCH with If-Match.
+    lose_next_response();
+    let r = t
+        .req(
+            "PATCH",
+            "/v1/shop/c/x",
+            Some(&key),
+            Some(json!({ "m": 1 })),
+            &[("if-match", &etag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["version"], 3);
+    assert_eq!(t.backend.commit_count("apps/shop"), commits + 2);
+    let etag = r.header("etag").unwrap();
+
+    // DELETE with If-Match: a landed delete leaves nothing behind, not a 404.
+    lose_next_response();
+    let r = t
+        .req(
+            "DELETE",
+            "/v1/shop/c/x",
+            Some(&key),
+            None,
+            &[("if-match", &etag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert!(stored(&t, "shop", "c/x.json").is_none());
+    assert_eq!(t.backend.commit_count("apps/shop"), commits + 3);
+
+    // Key creation: exactly one new key, and the returned secret is the stored one.
+    let keys_before = t.get("/v1/shop/_keys", &key).await.body["meta"]["total"]
+        .as_u64()
+        .unwrap();
+    lose_next_response();
+    let r = t
+        .post(
+            "/v1/shop/_keys",
+            &key,
+            json!({ "name": "ci", "permissions": ["read"] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let secret = r.body["data"]["secret"].as_str().unwrap().to_string();
+    let keys_after = t.get("/v1/shop/_keys", &key).await.body["meta"]["total"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(keys_after, keys_before + 1, "no orphan key");
+    assert_eq!(t.get("/v1/shop/c", &secret).await.status, StatusCode::OK);
+
+    // Schema change.
+    let commits = t.backend.commit_count("apps/shop");
+    lose_next_response();
+    let r = t
+        .put(
+            "/v1/shop/_collections/c",
+            &key,
+            json!({ "schema": { "type": "object" } }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(t.backend.commit_count("apps/shop"), commits + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_violating_record_landing_during_a_schema_change_blocks_it() {
+    let (t, hooked) = harness(6);
+    let key = t.create_app("shop").await;
+    t.put("/v1/shop/users/ok", &key, json!({ "email": "a@b.co" }))
+        .await;
+    // Another writer stores a record without an email after the schema check could
+    // have run, just before the schema commit.
+    hooked.before_next_commit(|mem, branch, _| {
+        mem.external_commit(
+            branch,
+            &[Change::Put {
+                path: "users/bad.json".into(),
+                text: created_elsewhere("bad", json!({ "name": "no email" })),
+            }],
+        )
+    });
+    let schema = json!({ "type": "object", "required": ["email"] });
+    let r = t
+        .put(
+            "/v1/shop/_collections/users",
+            &key,
+            json!({ "schema": schema }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.code(), "schema_rejects_existing_records");
+    assert_eq!(r.body["error"]["details"]["records"][0]["id"], "bad");
+    let app = t.backend.raw_file("apps/shop", "_app.json").unwrap();
+    assert!(!app.contains("required"), "the schema was not saved");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_record_landing_during_a_collection_delete_is_deleted_too() {
+    let (t, hooked) = harness(6);
+    let key = t.create_app("shop").await;
+    t.put("/v1/shop/tmp/a", &key, json!({})).await;
+    hooked.before_next_commit(|mem, branch, _| {
+        mem.external_commit(
+            branch,
+            &[Change::Put {
+                path: "tmp/late.json".into(),
+                text: created_elsewhere("late", json!({})),
+            }],
+        )
+    });
+    let r = t
+        .delete("/v1/shop/_collections/tmp?confirm=tmp", &key)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["recordsDeleted"], 2);
+    assert!(
+        t.backend
+            .raw_files("apps/shop")
+            .keys()
+            .all(|p| !p.starts_with("tmp/"))
+    );
 }

@@ -157,7 +157,10 @@ impl From<BackendError> for ApiError {
                     "The server could not authenticate with its storage backend",
                 )
             }
-            BackendError::TooLarge(msg) => Self::payload_too_large(msg),
+            BackendError::TooLarge(msg) => {
+                log_upstream("too_large", &msg);
+                Self::payload_too_large("The request is too large for the storage backend")
+            }
             BackendError::Invalid(msg) => {
                 log_upstream("invalid", &msg);
                 Self::new(

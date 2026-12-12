@@ -405,6 +405,7 @@ mod tests {
 
     fn rec(id: &str, data: Value) -> RecordFile {
         RecordFile {
+            write_id: None,
             id: id.into(),
             version: 1,
             created_at: format!("2026-01-01T00:00:0{}Z", id.len() % 10),

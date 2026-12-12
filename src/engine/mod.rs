@@ -16,9 +16,12 @@
 //! state it replaces, and a concurrent `PATCH` is re-applied on top of the newer data
 //! instead of overwriting it. A write that changes nothing makes no commit.
 //!
-//! Ids and timestamps are fixed before the first attempt. If an attempt's commit
-//! landed but its response was lost, the replay finds its own record already there,
-//! byte for byte, and reports success rather than a false conflict.
+//! Ids, timestamps and a random write id are fixed before the first attempt, and every
+//! record file a transaction writes carries that write id. If an attempt's commit
+//! landed but its response was lost, the next attempt finds the write id in the
+//! snapshot and returns the landed attempt's results instead of applying the
+//! operations a second time (no false 409/412, no double increment). Deleting a record
+//! that is already gone succeeds on a retry, since a landed delete leaves no trace.
 
 pub mod model;
 pub mod patch;
@@ -30,7 +33,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backend::{Backend, BackendError, Blob, Change, CommitInfo, EntryKind, Freshness};
+use crate::backend::{
+    Backend, BackendError, Blob, Change, CommitInfo, Entry, EntryKind, Freshness, Snapshot,
+};
 use crate::config::Config;
 use crate::error::{ApiError, ApiResult};
 use crate::ids;
@@ -275,15 +280,20 @@ impl Store {
             keys: vec![],
         };
         let issued = if req.issue_key {
-            Some(self.new_key(
-                &mut doc,
-                CreateKeyRequest {
-                    name: "default".into(),
-                    permissions: vec![Permission::Admin],
-                    collections: None,
-                    expires_at: None,
-                },
-            )?)
+            let kreq = CreateKeyRequest {
+                name: "default".into(),
+                permissions: vec![Permission::Admin],
+                collections: None,
+                expires_at: None,
+            };
+            let generated = keys::generate(self.cfg.key_pepper.as_bytes())?;
+            let record = key_record(&generated, &kreq, &doc.created_at);
+            let view = record.view();
+            doc.keys.push(record);
+            Some(IssuedKey {
+                key: view,
+                secret: generated.token,
+            })
         } else {
             None
         };
@@ -384,7 +394,44 @@ impl Store {
         }
     }
 
+    /// A snapshot of `_app.json` (plus `paths`) and the parsed application document.
+    async fn snapshot_app(&self, app: &str, paths: &[String]) -> ApiResult<(Snapshot, AppDoc)> {
+        let snap = match self.backend.snapshot(&self.branch(app), paths).await {
+            Ok(s) => s,
+            Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
+            Err(e) => return Err(e.into()),
+        };
+        let doc = match snap.files.get(APP_DOC) {
+            Some(Some(blob)) => AppDoc::parse(&blob.text)?,
+            _ => return Err(app_not_found(app)),
+        };
+        Ok((snap, doc))
+    }
+
+    /// Handle a failed compare-and-swap commit: back off and return `Ok` to try again,
+    /// or return the error to give up with.
+    async fn after_failed_commit(
+        &self,
+        app: &str,
+        err: BackendError,
+        attempt: u32,
+    ) -> ApiResult<()> {
+        match err {
+            BackendError::Conflict if attempt + 1 < self.cfg.limits.max_commit_attempts => {
+                tokio::time::sleep(backoff(attempt)).await;
+                Ok(())
+            }
+            BackendError::Conflict => Err(ApiError::write_contention()),
+            BackendError::NotFound(_) => Err(app_not_found(app)),
+            e => Err(e.into()),
+        }
+    }
+
     /// Read-modify-write of `_app.json` under compare-and-swap.
+    ///
+    /// `f` must be idempotent. A change that leaves the document as it was makes no
+    /// commit, which is also what makes a replay safe: if an attempt's commit landed
+    /// but was reported as failed, the next attempt finds the change already there.
     async fn update_app_doc<T>(
         &self,
         app: &str,
@@ -396,21 +443,16 @@ impl Store {
         let branch = self.branch(app);
         let ts = now();
         for attempt in 0..self.cfg.limits.max_commit_attempts {
-            let snap = match self.backend.snapshot(&branch, &[APP_DOC.to_string()]).await {
-                Ok(s) => s,
-                Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
-                Err(e) => return Err(e.into()),
-            };
-            let Some(Some(blob)) = snap.files.get(APP_DOC) else {
-                return Err(app_not_found(app));
-            };
-            let mut doc = AppDoc::parse(&blob.text)?;
+            let (snap, before) = self.snapshot_app(app, &[APP_DOC.to_string()]).await?;
+            let mut doc = before.clone();
             let out = f(&mut doc)?;
+            if doc == before {
+                return Ok((doc, out));
+            }
             doc.updated_at = ts.clone();
-            let text = doc.to_text();
             let change = [Change::Put {
                 path: APP_DOC.into(),
-                text,
+                text: doc.to_text(),
             }];
             match self
                 .backend
@@ -423,8 +465,7 @@ impl Store {
                 .await
             {
                 Ok(_) => return Ok((doc, out)),
-                Err(BackendError::Conflict) => tokio::time::sleep(backoff(attempt)).await,
-                Err(e) => return Err(e.into()),
+                Err(e) => self.after_failed_commit(app, e, attempt).await?,
             }
         }
         Err(ApiError::write_contention())
@@ -432,76 +473,40 @@ impl Store {
 
     // ----- keys --------------------------------------------------------------------------
 
-    fn new_key(&self, doc: &mut AppDoc, req: CreateKeyRequest) -> ApiResult<IssuedKey> {
-        let name = req.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > 100 {
-            return Err(ApiError::bad_request("key name must be 1-100 characters"));
-        }
-        if req.permissions.is_empty() {
-            return Err(ApiError::bad_request(
-                "a key needs at least one permission: read, write, delete or admin",
-            ));
-        }
-        if let Some(cols) = &req.collections {
-            if cols.is_empty() {
-                return Err(ApiError::bad_request(
-                    "collections, when given, must list at least one collection",
-                ));
-            }
-            for c in cols {
-                names::validate_collection(c)?;
-            }
-        }
-        if let Some(exp) = &req.expires_at {
-            let t = chrono::DateTime::parse_from_rfc3339(exp)
-                .map_err(|_| ApiError::bad_request("expiresAt must be an RFC 3339 timestamp"))?;
-            if t <= chrono::Utc::now() {
-                return Err(ApiError::bad_request("expiresAt must be in the future"));
-            }
-        }
-        if doc.keys.iter().filter(|k| k.revoked_at.is_none()).count() >= 100 {
-            return Err(ApiError::conflict(
-                "too_many_keys",
-                "An application can have at most 100 active keys",
-            ));
-        }
-        let generated = keys::generate(self.cfg.key_pepper.as_bytes())?;
-        let mut permissions = req.permissions;
-        permissions.sort();
-        permissions.dedup();
-        let record = KeyRecord {
-            id: generated.id,
-            name,
-            hash: generated.hash,
-            permissions,
-            collections: req.collections,
-            created_at: now(),
-            expires_at: req.expires_at,
-            revoked_at: None,
-        };
-        let view = record.view();
-        doc.keys.push(record);
-        Ok(IssuedKey {
-            key: view,
-            secret: generated.token,
-        })
-    }
-
     pub async fn create_key(
         &self,
         app: &str,
         req: CreateKeyRequest,
         ctx: &Ctx,
     ) -> ApiResult<IssuedKey> {
-        let (_, issued) = self
-            .update_app_doc(
-                app,
-                &format!("create key '{}'", req.name.trim()),
-                ctx,
-                |doc| self.new_key(doc, req.clone()),
-            )
+        validate_key_request(&req)?;
+        // Generated once: a replay after a commit that landed finds this exact key
+        // already stored instead of adding a second one.
+        let generated = keys::generate(self.cfg.key_pepper.as_bytes())?;
+        let record = key_record(&generated, &req, &now());
+        let (_, view) = self
+            .update_app_doc(app, &format!("create key '{}'", record.name), ctx, |doc| {
+                if let Some(existing) = doc.keys.iter().find(|k| k.id == record.id) {
+                    return if existing.hash == record.hash {
+                        Ok(existing.view())
+                    } else {
+                        Err(ApiError::internal("Key id collision; retry the request"))
+                    };
+                }
+                if doc.keys.iter().filter(|k| k.revoked_at.is_none()).count() >= 100 {
+                    return Err(ApiError::conflict(
+                        "too_many_keys",
+                        "An application can have at most 100 active keys",
+                    ));
+                }
+                doc.keys.push(record.clone());
+                Ok(record.view())
+            })
             .await?;
-        Ok(issued)
+        Ok(IssuedKey {
+            key: view,
+            secret: generated.token,
+        })
     }
 
     pub async fn list_keys(&self, app: &str) -> ApiResult<Vec<KeyView>> {
@@ -631,8 +636,11 @@ impl Store {
     }
 
     /// Create or update a collection's configuration (its schema; `None` removes it).
-    /// Existing records are checked against a new schema first: the call fails with
-    /// 422 and lists offending records rather than leaving the collection inconsistent.
+    ///
+    /// Existing records are checked against a new schema as of the exact head the
+    /// schema commit is conditioned on: a violating record written concurrently either
+    /// shows up in the check or makes the commit lose the compare-and-swap and retry.
+    /// If any record fails, nothing changes and the call returns 422 listing them.
     pub async fn put_collection(
         &self,
         app: &str,
@@ -640,61 +648,84 @@ impl Store {
         schema: Option<Value>,
         ctx: &Ctx,
     ) -> ApiResult<CollectionView> {
+        names::validate_app(app)?;
         names::validate_collection(collection)?;
         if let Some(s) = &schema {
             schema::check(s).map_err(|msg| {
                 ApiError::new(axum::http::StatusCode::BAD_REQUEST, "invalid_schema", msg)
             })?;
-            let existing = self.scan_records(app, collection).await?;
-            let mut problems = Vec::new();
-            for (rec, _) in &existing {
-                let errors = schema::validate(s, &Value::Object(rec.data.clone()));
-                if !errors.is_empty() {
-                    problems.push(json!({ "id": rec.id, "errors": errors }));
-                    if problems.len() >= 20 {
-                        break;
+        }
+        let branch = self.branch(app);
+        let ts = now();
+        let view = |doc: &AppDoc, records: usize| {
+            let cfg = doc.collections.get(collection);
+            CollectionView {
+                name: collection.to_string(),
+                records: Some(records),
+                schema: cfg.and_then(|c| c.schema.clone()),
+                created_at: cfg.map(|c| c.created_at.clone()),
+                updated_at: cfg.map(|c| c.updated_at.clone()),
+            }
+        };
+        for attempt in 0..self.cfg.limits.max_commit_attempts {
+            let (snap, mut doc) = self.snapshot_app(app, &[APP_DOC.to_string()]).await?;
+            let entries = self.record_entries_at(app, &snap.head, collection).await?;
+            let unchanged = doc
+                .collections
+                .get(collection)
+                .is_some_and(|c| c.schema == schema);
+            if unchanged {
+                // Nothing to do, or a replay of an attempt that already landed.
+                return Ok(view(&doc, entries.len()));
+            }
+            if let Some(s) = &schema {
+                self.check_scan_size(collection, entries.len())?;
+                let existing = self.load_records(collection, &entries).await?;
+                let mut problems = Vec::new();
+                for (rec, _) in &existing {
+                    let errors = schema::validate(s, &Value::Object(rec.data.clone()));
+                    if !errors.is_empty() {
+                        problems.push(json!({ "id": rec.id, "errors": errors }));
+                        if problems.len() >= 20 {
+                            break;
+                        }
                     }
                 }
+                if !problems.is_empty() {
+                    return Err(ApiError::new(
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        "schema_rejects_existing_records",
+                        "Some existing records do not match the new schema; fix them first",
+                    )
+                    .with_details(json!({ "records": problems })));
+                }
             }
-            if !problems.is_empty() {
-                return Err(ApiError::new(
-                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                    "schema_rejects_existing_records",
-                    "Some existing records do not match the new schema; fix them first",
-                )
-                .with_details(json!({ "records": problems })));
+            let entry = doc
+                .collections
+                .entry(collection.to_string())
+                .or_insert_with(|| CollectionConfig {
+                    schema: None,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                });
+            entry.schema = schema.clone();
+            entry.updated_at = ts.clone();
+            doc.updated_at = ts.clone();
+            let change = [Change::Put {
+                path: APP_DOC.into(),
+                text: doc.to_text(),
+            }];
+            let msg = commit_message(app, &format!("configure collection {collection}"), ctx);
+            match self
+                .backend
+                .commit(&branch, &snap.head, &change, &msg)
+                .await
+            {
+                Ok(_) => return Ok(view(&doc, entries.len())),
+                Err(e) => self.after_failed_commit(app, e, attempt).await?,
             }
         }
-        let ts = now();
-        let (doc, _) = self
-            .update_app_doc(
-                app,
-                &format!("configure collection {collection}"),
-                ctx,
-                |doc| {
-                    let entry = doc
-                        .collections
-                        .entry(collection.to_string())
-                        .or_insert_with(|| CollectionConfig {
-                            schema: None,
-                            created_at: ts.clone(),
-                            updated_at: ts.clone(),
-                        });
-                    entry.schema = schema.clone();
-                    entry.updated_at = ts.clone();
-                    Ok(())
-                },
-            )
-            .await?;
-        let cfg = doc.collections.get(collection).cloned();
-        let records = self.record_entries(app, collection).await?.len();
-        Ok(CollectionView {
-            name: collection.to_string(),
-            records: Some(records),
-            schema: cfg.as_ref().and_then(|c| c.schema.clone()),
-            created_at: cfg.as_ref().map(|c| c.created_at.clone()),
-            updated_at: cfg.map(|c| c.updated_at),
-        })
+        Err(ApiError::write_contention())
     }
 
     /// Delete a collection: every record and its configuration, in one commit.
@@ -705,44 +736,33 @@ impl Store {
         collection: &str,
         ctx: &Ctx,
     ) -> ApiResult<usize> {
+        names::validate_app(app)?;
         names::validate_collection(collection)?;
         let branch = self.branch(app);
+        let mut deleted_earlier: Option<usize> = None;
         for attempt in 0..self.cfg.limits.max_commit_attempts {
-            let snap = match self.backend.snapshot(&branch, &[APP_DOC.to_string()]).await {
-                Ok(s) => s,
-                Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
-                Err(e) => return Err(e.into()),
-            };
-            let Some(Some(blob)) = snap.files.get(APP_DOC) else {
-                return Err(app_not_found(app));
-            };
-            let mut doc = AppDoc::parse(&blob.text)?;
-            // Listed after the snapshot, so the listing is at least as new as the head we
-            // commit against; if it is newer, the compare-and-swap fails and we retry.
-            let entries = match self
-                .backend
-                .list_dir(&branch, collection, Freshness::Latest)
-                .await
-            {
-                Ok(e) => e.unwrap_or_default(),
-                Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
-                Err(e) => return Err(e.into()),
-            };
+            let (snap, mut doc) = self.snapshot_app(app, &[APP_DOC.to_string()]).await?;
+            // Listed at the snapshot's head: exactly the files this commit may delete.
+            let entries = self.record_entries_at(app, &snap.head, collection).await?;
             let had_config = doc.collections.remove(collection).is_some();
-            let mut changes: Vec<Change> = entries
-                .iter()
-                .filter(|e| e.kind == EntryKind::File)
-                .map(|e| Change::Delete {
-                    path: format!("{collection}/{}", e.name),
-                })
-                .collect();
-            let deleted = changes.len();
+            let deleted = entries.len();
             if deleted == 0 && !had_config {
+                // After a failed attempt, an already-empty collection means it is gone:
+                // our earlier commit landed, or another request deleted it.
+                if let Some(n) = deleted_earlier {
+                    return Ok(n);
+                }
                 return Err(ApiError::not_found(
                     "collection_not_found",
                     format!("Collection '{collection}' has no records and no schema"),
                 ));
             }
+            let mut changes: Vec<Change> = entries
+                .iter()
+                .map(|(id, _)| Change::Delete {
+                    path: names::record_path(collection, id),
+                })
+                .collect();
             if had_config {
                 doc.updated_at = now();
                 changes.push(Change::Put {
@@ -761,14 +781,10 @@ impl Store {
                 .await
             {
                 Ok(_) => return Ok(deleted),
-                Err(BackendError::Conflict) | Err(BackendError::Invalid(_))
-                    if attempt + 1 < self.cfg.limits.max_commit_attempts =>
-                {
-                    // Invalid: the listing named a file the snapshot's head no longer has.
-                    tokio::time::sleep(backoff(attempt)).await
+                Err(e) => {
+                    deleted_earlier = Some(deleted);
+                    self.after_failed_commit(app, e, attempt).await?
                 }
-                Err(BackendError::Conflict) => break,
-                Err(e) => return Err(e.into()),
             }
         }
         Err(ApiError::write_contention())
@@ -782,26 +798,43 @@ impl Store {
         app: &str,
         collection: &str,
     ) -> ApiResult<Vec<(String, String)>> {
-        let entries = match self
+        match self
             .backend
             .list_dir(&self.branch(app), collection, self.read_freshness())
             .await
         {
-            Ok(e) => e.unwrap_or_default(),
-            Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out: Vec<(String, String)> = entries
-            .into_iter()
-            .filter(|e| e.kind == EntryKind::File)
-            .filter_map(|e| {
-                e.name
-                    .strip_suffix(".json")
-                    .map(|id| (id.to_string(), e.oid))
-            })
-            .collect();
-        out.sort();
-        Ok(out)
+            Ok(e) => Ok(record_pairs(e.unwrap_or_default())),
+            Err(BackendError::NotFound(_)) => Err(app_not_found(app)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Like [`Store::record_entries`], exactly as of `commit`.
+    async fn record_entries_at(
+        &self,
+        app: &str,
+        commit: &str,
+        collection: &str,
+    ) -> ApiResult<Vec<(String, String)>> {
+        match self.backend.list_dir_at(commit, collection).await {
+            Ok(e) => Ok(record_pairs(e.unwrap_or_default())),
+            Err(BackendError::NotFound(_)) => Err(app_not_found(app)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn check_scan_size(&self, collection: &str, records: usize) -> ApiResult<()> {
+        if records > self.cfg.limits.max_scan {
+            return Err(ApiError::new(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "query_too_large",
+                format!(
+                    "Collection '{collection}' has {records} records; operations that read every record scan at most {}. Page by id instead.",
+                    self.cfg.limits.max_scan
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Fetch and parse the given record blobs, skipping (and logging) unreadable files.
@@ -824,26 +857,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    async fn scan_records(
-        &self,
-        app: &str,
-        collection: &str,
-    ) -> ApiResult<Vec<(RecordFile, String)>> {
-        let entries = self.record_entries(app, collection).await?;
-        if entries.len() > self.cfg.limits.max_scan {
-            return Err(ApiError::new(
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "query_too_large",
-                format!(
-                    "Collection '{collection}' has {} records; queries that filter or sort by data scan at most {}",
-                    entries.len(),
-                    self.cfg.limits.max_scan
-                ),
-            ));
-        }
-        self.load_records(collection, &entries).await
     }
 
     pub async fn get_record(&self, app: &str, collection: &str, id: &str) -> ApiResult<RecordView> {
@@ -919,17 +932,7 @@ impl Store {
             });
         }
 
-        if entries.len() > self.cfg.limits.max_scan {
-            return Err(ApiError::new(
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "query_too_large",
-                format!(
-                    "Collection '{collection}' has {} records; queries that filter or sort by data scan at most {}. Page by id instead.",
-                    entries.len(),
-                    self.cfg.limits.max_scan
-                ),
-            ));
-        }
+        self.check_scan_size(collection, entries.len())?;
         let mut matching: Vec<(RecordFile, String)> = self
             .load_records(collection, &entries)
             .await?
@@ -1020,6 +1023,7 @@ impl Store {
             }
         }
         let ts = now();
+        let write_id = ids::request_id();
         let branch = self.branch(app);
         let mut paths: Vec<String> = vec![APP_DOC.to_string()];
         for op in &ops {
@@ -1029,18 +1033,18 @@ impl Store {
             }
         }
 
+        // Outcomes of the previous attempt, whose commit may have landed unseen.
+        let mut previous: Option<Vec<Outcome>> = None;
         for attempt in 0..self.cfg.limits.max_commit_attempts {
-            let snap = match self.backend.snapshot(&branch, &paths).await {
-                Ok(s) => s,
-                Err(BackendError::NotFound(_)) => return Err(app_not_found(app)),
-                Err(e) => return Err(e.into()),
-            };
-            let Some(Some(app_blob)) = snap.files.get(APP_DOC) else {
-                return Err(app_not_found(app));
-            };
-            let doc = AppDoc::parse(&app_blob.text)?;
-
-            let (outcomes, changes) = self.apply(&doc, &ops, &snap.files, &ts)?;
+            let (snap, doc) = self.snapshot_app(app, &paths).await?;
+            let replay = previous.is_some();
+            if let Some(outcomes) = previous.take()
+                && carries_write_id(&snap.files, &write_id)
+            {
+                return Ok(outcomes);
+            }
+            let (outcomes, changes) =
+                self.apply(&doc, &ops, &snap.files, &ts, &write_id, replay)?;
             if changes.is_empty() {
                 return Ok(outcomes);
             }
@@ -1056,20 +1060,26 @@ impl Store {
                 .await
             {
                 Ok(_) => return Ok(outcomes),
-                Err(BackendError::Conflict) => tokio::time::sleep(backoff(attempt)).await,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    previous = Some(outcomes);
+                    self.after_failed_commit(app, e, attempt).await?
+                }
             }
         }
         Err(ApiError::write_contention())
     }
 
     /// Apply operations to a snapshot in memory. Returns outcomes and the net file changes.
+    /// Every record written carries `write_id`. With `replay` (a retry), deleting a
+    /// record that is already gone succeeds: a landed delete leaves no other trace.
     fn apply(
         &self,
         doc: &AppDoc,
         ops: &[Op],
         files: &HashMap<String, Option<Blob>>,
         ts: &str,
+        write_id: &str,
+        replay: bool,
     ) -> ApiResult<(Vec<Outcome>, Vec<Change>)> {
         // Current text of every touched path, updated as operations apply.
         let mut state: HashMap<String, Option<String>> = files
@@ -1131,22 +1141,7 @@ impl Store {
             let new_data: Option<Map<String, Value>> = match op {
                 Op::Create { data, .. } => {
                     let data = as_object(data).map_err(at)?;
-                    if let Some(existing) = &current_text {
-                        // Our own earlier attempt may have landed: identical bytes mean success.
-                        let ours = RecordFile {
-                            id: id.to_string(),
-                            version: 1,
-                            created_at: ts.to_string(),
-                            updated_at: ts.to_string(),
-                            data: data.clone(),
-                        };
-                        if *existing == ours.to_text() {
-                            outcomes.push(Outcome::Written {
-                                record: ours.view_of_text(collection, existing),
-                                created: true,
-                            });
-                            continue;
-                        }
+                    if current.is_some() {
                         return Err(at(ApiError::conflict(
                             "record_exists",
                             format!("Record '{id}' already exists in collection '{collection}'"),
@@ -1165,20 +1160,27 @@ impl Store {
                     precondition,
                     ..
                 } => {
-                    check(precondition).map_err(at)?;
-                    let Some(cur) = &current else {
-                        return Err(at(record_not_found(collection, id)));
-                    };
                     if !patch.is_object() {
                         return Err(at(ApiError::bad_request(
                             "A PATCH body must be a JSON object (merge patch)",
                         )));
                     }
+                    check(precondition).map_err(at)?;
+                    let Some(cur) = &current else {
+                        return Err(at(record_not_found(collection, id)));
+                    };
                     let mut merged = Value::Object(cur.data.clone());
                     patch::merge(&mut merged, patch);
                     Some(as_object(&merged).map_err(at)?)
                 }
                 Op::Delete { precondition, .. } => {
+                    if replay && current.is_none() {
+                        outcomes.push(Outcome::Deleted {
+                            collection: collection.to_string(),
+                            id: id.to_string(),
+                        });
+                        continue;
+                    }
                     check(precondition).map_err(at)?;
                     if current.is_none() {
                         return Err(at(record_not_found(collection, id)));
@@ -1218,6 +1220,7 @@ impl Store {
                                 version: cur.version + 1,
                                 created_at: cur.created_at.clone(),
                                 updated_at: ts.to_string(),
+                                write_id: Some(write_id.to_string()),
                                 data,
                             },
                             false,
@@ -1228,6 +1231,7 @@ impl Store {
                                 version: 1,
                                 created_at: ts.to_string(),
                                 updated_at: ts.to_string(),
+                                write_id: Some(write_id.to_string()),
                                 data,
                             },
                             true,
@@ -1268,6 +1272,83 @@ impl Store {
         changes.sort_by(|a, b| a.path().cmp(b.path()));
         Ok((outcomes, changes))
     }
+}
+
+/// Request-only checks for a new key (the active-key limit needs the document).
+fn validate_key_request(req: &CreateKeyRequest) -> ApiResult<()> {
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(ApiError::bad_request("key name must be 1-100 characters"));
+    }
+    if req.permissions.is_empty() {
+        return Err(ApiError::bad_request(
+            "a key needs at least one permission: read, write, delete or admin",
+        ));
+    }
+    if let Some(cols) = &req.collections {
+        if cols.is_empty() {
+            return Err(ApiError::bad_request(
+                "collections, when given, must list at least one collection",
+            ));
+        }
+        for c in cols {
+            names::validate_collection(c)?;
+        }
+    }
+    if let Some(exp) = &req.expires_at {
+        let t = chrono::DateTime::parse_from_rfc3339(exp)
+            .map_err(|_| ApiError::bad_request("expiresAt must be an RFC 3339 timestamp"))?;
+        if t <= chrono::Utc::now() {
+            return Err(ApiError::bad_request("expiresAt must be in the future"));
+        }
+    }
+    Ok(())
+}
+
+/// The stored form of a freshly generated key.
+fn key_record(generated: &keys::GeneratedKey, req: &CreateKeyRequest, ts: &str) -> KeyRecord {
+    let mut permissions = req.permissions.clone();
+    permissions.sort();
+    permissions.dedup();
+    KeyRecord {
+        id: generated.id.clone(),
+        name: req.name.trim().to_string(),
+        hash: generated.hash.clone(),
+        permissions,
+        collections: req.collections.clone(),
+        created_at: ts.to_string(),
+        expires_at: req.expires_at.clone(),
+        revoked_at: None,
+    }
+}
+
+/// `(id, blob oid)` of the record files in a directory listing, sorted by id.
+fn record_pairs(entries: Vec<Entry>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = entries
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::File)
+        .filter_map(|e| {
+            e.name
+                .strip_suffix(".json")
+                .map(|id| (id.to_string(), e.oid))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether any record in `files` was last written by the transaction `write_id`.
+/// Commits are atomic, so one such record means that transaction's commit landed.
+fn carries_write_id(files: &HashMap<String, Option<Blob>>, write_id: &str) -> bool {
+    files.iter().any(|(path, blob)| {
+        path != APP_DOC
+            && blob.as_ref().is_some_and(|b| {
+                RecordFile::parse(&b.text)
+                    .ok()
+                    .and_then(|r| r.write_id)
+                    .is_some_and(|w| w == write_id)
+            })
+    })
 }
 
 fn op_id(op: &Op) -> &str {

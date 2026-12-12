@@ -156,8 +156,8 @@ pub trait Backend: Send + Sync + 'static {
     /// Fails with `NotFound` if the branch does not exist.
     async fn snapshot(&self, branch: &str, paths: &[String]) -> BackendResult<Snapshot>;
 
-    /// Read one file at the branch's latest state. `Ok(None)` if it does not exist;
-    /// `NotFound` if the branch does not exist.
+    /// Read one file at the branch's latest state. `Ok(None)` if the file does not
+    /// exist; `NotFound` if the branch does not exist.
     async fn read_file(
         &self,
         branch: &str,
@@ -172,6 +172,11 @@ pub trait Backend: Send + Sync + 'static {
         dir: &str,
         freshness: Freshness,
     ) -> BackendResult<Option<Vec<Entry>>>;
+
+    /// List a directory exactly as of `commit` (a head returned by [`Backend::snapshot`]).
+    /// Used where a decision must rest on the same state the compare-and-swap protects.
+    /// `Ok(None)` if the directory does not exist at that commit.
+    async fn list_dir_at(&self, commit: &str, dir: &str) -> BackendResult<Option<Vec<Entry>>>;
 
     /// Fetch blob contents by id. Ids that do not exist are absent from the map.
     async fn read_blobs(&self, oids: &[Oid]) -> BackendResult<HashMap<Oid, String>>;

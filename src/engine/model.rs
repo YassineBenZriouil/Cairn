@@ -211,6 +211,10 @@ pub struct RecordFile {
     pub version: u64,
     pub created_at: String,
     pub updated_at: String,
+    /// Random id of the transaction that last wrote this file. A retry uses it to
+    /// recognise its own earlier commit after a lost response. Not part of the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_id: Option<String>,
     pub data: Map<String, Value>,
 }
 
@@ -360,6 +364,7 @@ mod tests {
         data.insert("b".into(), Value::from(1));
         data.insert("a".into(), Value::from("x"));
         let f = RecordFile {
+            write_id: Some("w".into()),
             id: "r1".into(),
             version: 1,
             created_at: "t".into(),

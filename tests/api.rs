@@ -854,3 +854,43 @@ async fn cors_is_opt_in() {
         .await;
     assert!(r.header("access-control-allow-origin").is_none());
 }
+
+#[tokio::test]
+async fn application_document_changes_that_change_nothing_make_no_commit() {
+    let t = TestApp::new();
+    let key = t.create_app("shop").await;
+    let r = t
+        .post(
+            "/v1/shop/_keys",
+            &key,
+            json!({ "name": "ci", "permissions": ["read"] }),
+        )
+        .await;
+    let kid = r.body["data"]["id"].as_str().unwrap().to_string();
+    t.delete(&format!("/v1/shop/_keys/{kid}"), &key).await;
+    let schema = json!({ "schema": { "type": "object" } });
+    t.put("/v1/shop/_collections/c", &key, schema.clone()).await;
+    let admin = t.admin.clone();
+    t.patch(
+        "/v1/admin/apps/shop",
+        &admin,
+        json!({ "description": "Shop" }),
+    )
+    .await;
+    let commits = t.backend.commit_count("apps/shop");
+
+    let r = t.delete(&format!("/v1/shop/_keys/{kid}"), &key).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["data"]["active"], false);
+    let r = t.put("/v1/shop/_collections/c", &key, schema).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = t
+        .patch(
+            "/v1/admin/apps/shop",
+            &admin,
+            json!({ "description": "Shop" }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(t.backend.commit_count("apps/shop"), commits);
+}

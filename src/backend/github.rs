@@ -295,6 +295,19 @@ impl GitHubBackend {
 
     /// A GraphQL call. Returns `data`, or the mapped error.
     async fn graphql(&self, query: &str, variables: Value, mutation: bool) -> BackendResult<Value> {
+        self.graphql_tolerating(query, variables, mutation, |_| false)
+            .await
+    }
+
+    /// Like [`Self::graphql`], but errors for which `expected` is true are dropped:
+    /// the fields they name are simply null in the data.
+    async fn graphql_tolerating(
+        &self,
+        query: &str,
+        variables: Value,
+        mutation: bool,
+        expected: impl Fn(&Value) -> bool,
+    ) -> BackendResult<Value> {
         let payload = json!({ "query": query, "variables": variables });
         // A mutation is retried once on a transport failure: it carries
         // `expectedHeadOid`, so if the first attempt did land, the retry fails with
@@ -326,13 +339,11 @@ impl GitHubBackend {
                 "graphql",
             ));
         }
-        if let Some(errors) = resp
-            .body
-            .get("errors")
-            .and_then(Value::as_array)
-            .filter(|e| !e.is_empty())
-        {
-            return Err(map_graphql_errors(errors));
+        if let Some(errors) = resp.body.get("errors").and_then(Value::as_array) {
+            let errors: Vec<Value> = errors.iter().filter(|e| !expected(e)).cloned().collect();
+            if !errors.is_empty() {
+                return Err(map_graphql_errors(&errors));
+            }
         }
         Ok(resp.body.get("data").cloned().unwrap_or(Value::Null))
     }
@@ -726,7 +737,9 @@ impl Backend for GitHubBackend {
         let query = format!(
             "query({decl}) {{ repository(owner: $owner, name: $name) {{ ref(qualifiedName: $ref) {{ target {{ oid ... on Commit {{{fields} }} }} }} }} }}"
         );
-        let data = self.graphql(&query, vars, false).await?;
+        let data = self
+            .graphql_tolerating(&query, vars, false, is_absent_file_error)
+            .await?;
         let target = &data["repository"]["ref"]["target"];
         let head = target["oid"]
             .as_str()
@@ -1103,12 +1116,37 @@ pub(crate) fn map_status(
     }
 }
 
+/// GitHub answers a snapshot path that does not exist on the commit with a null
+/// `fN` field *and* a `NOT_FOUND` error naming it. That is an absent file (a record
+/// about to be created), not a failed query.
+fn is_absent_file_error(e: &Value) -> bool {
+    let alias = e["path"].as_array().and_then(|p| match p.as_slice() {
+        [r, f, t, alias] if r == "repository" && f == "ref" && t == "target" => alias.as_str(),
+        _ => None,
+    });
+    e["type"] == "NOT_FOUND"
+        && alias
+            .and_then(|a| a.strip_prefix('f'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Two commits that pass GitHub's `expectedHeadOid` check at the same moment race to
+/// update the ref; the loser gets `FORBIDDEN` "is at <winner> but expected <head>"
+/// instead of `STALE_DATA`. Nothing was written: it is a lost compare-and-swap.
+fn is_ref_race(lower: &str) -> bool {
+    static RACE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"is at [0-9a-f]{40,64} but expected [0-9a-f]{40,64}").expect("regex")
+    });
+    RACE.is_match(lower)
+}
+
 pub(crate) fn map_graphql_errors(errors: &[Value]) -> BackendError {
     let first = &errors[0];
     let kind = first["type"].as_str().unwrap_or_default();
     let msg = first["message"].as_str().unwrap_or_default().to_string();
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("expected branch to point to") || kind == "STALE_DATA" {
+    if lower.contains("expected branch to point to") || kind == "STALE_DATA" || is_ref_race(&lower)
+    {
         return BackendError::Conflict;
     }
     if kind == "RATE_LIMITED" || lower.contains("rate limit") {

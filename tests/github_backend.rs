@@ -1528,3 +1528,87 @@ async fn a_truncated_tree_is_directory_too_large() {
         "{r:?}"
     );
 }
+
+#[tokio::test]
+async fn snapshot_reads_github_s_not_found_error_for_a_missing_file_as_absent() {
+    // GitHub's real answer for a path missing from the commit: the field is null
+    // *and* a NOT_FOUND error names it (captured from the live API).
+    let (server, gh) = github().await;
+    let app = "{\n  \"name\": \"shop\"\n}\n";
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": { "ref": { "target": {
+                "oid": HEAD,
+                "f0": { "oid": blob_oid(app.as_bytes()), "object": { "text": app, "isTruncated": false, "isBinary": false } },
+                "f1": null,
+            } } } },
+            "errors": [{
+                "type": "NOT_FOUND",
+                "path": ["repository", "ref", "target", "f1"],
+                "locations": [{ "line": 1, "column": 263 }],
+                "message": "Could not resolve file for path 'notes/x.json'.",
+            }],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let snap = gh
+        .snapshot("apps/shop", &["_app.json".into(), "notes/x.json".into()])
+        .await
+        .expect("a missing file is not an error");
+    assert_eq!(snap.head, HEAD);
+    assert_eq!(snap.files["_app.json"].as_ref().unwrap().text, app);
+    assert_eq!(snap.files["notes/x.json"], None);
+}
+
+#[tokio::test]
+async fn snapshot_still_fails_on_other_not_found_errors() {
+    let (server, gh) = github().await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "repository": null },
+            "errors": [{
+                "type": "NOT_FOUND",
+                "path": ["repository"],
+                "message": "Could not resolve to a Repository with the name 'acme/data'.",
+            }],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = gh.snapshot("apps/shop", &["_app.json".into()]).await;
+    assert!(matches!(r, Err(BackendError::NotFound(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_ref_update_that_lost_a_race_is_a_conflict_not_an_auth_failure() {
+    // Captured from GitHub with six concurrent commits on one branch: most losers
+    // get STALE_DATA, but one got this FORBIDDEN answer from the ref update itself.
+    let (server, gh) = github().await;
+    let winner = sha("winner");
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("createCommitOnBranch"))
+        .respond_with(graphql_error(
+            "FORBIDDEN",
+            &format!("is at {winner} but expected {HEAD}"),
+            "createCommitOnBranch",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = gh
+        .commit(
+            "apps/shop",
+            HEAD,
+            &[Change::Delete {
+                path: "c/x.json".into(),
+            }],
+            "cairn(shop): delete c/x",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, BackendError::Conflict);
+}

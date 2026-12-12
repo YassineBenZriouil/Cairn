@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+use cairn::backend::Backend;
 use cairn::backend::memory::MemoryBackend;
 use cairn::config::Config;
 
@@ -43,11 +44,21 @@ impl TestApp {
 
     pub fn with_config(cfg: Config) -> Self {
         let backend = Arc::new(MemoryBackend::new());
+        Self::with_backend(cfg, backend.clone(), backend)
+    }
+
+    /// A router over `backend` (typically a wrapper around `memory`), keeping
+    /// `memory` at hand for assertions, fault injection and call counting.
+    pub fn with_backend(
+        cfg: Config,
+        memory: Arc<MemoryBackend>,
+        backend: Arc<dyn Backend>,
+    ) -> Self {
         let admin = cfg.admin_token.clone();
-        let router = cairn::app_with_backend(backend.clone(), cfg);
+        let router = cairn::app_with_backend(backend, cfg);
         Self {
             router,
-            backend,
+            backend: memory,
             admin,
         }
     }
@@ -60,34 +71,7 @@ impl TestApp {
         body: Option<Value>,
         headers: &[(&str, &str)],
     ) -> Resp {
-        let mut b = Request::builder().method(method).uri(uri);
-        if let Some(t) = token {
-            b = b.header("authorization", format!("Bearer {t}"));
-        }
-        for (k, v) in headers {
-            b = b.header(*k, *v);
-        }
-        let req = match body {
-            Some(v) => b
-                .header("content-type", "application/json")
-                .body(Body::from(v.to_string()))
-                .unwrap(),
-            None => b.body(Body::empty()).unwrap(),
-        };
-        let resp = self.router.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let headers = resp.headers().clone();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        Resp {
-            status,
-            headers,
-            body,
-        }
+        send(&self.router, method, uri, token, body, headers).await
     }
 
     pub async fn get(&self, uri: &str, token: &str) -> Resp {
@@ -133,5 +117,44 @@ impl TestApp {
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
         r.body["data"]["secret"].as_str().unwrap().to_string()
+    }
+}
+
+/// Send one request through `router` and decode the JSON response (any backend).
+pub async fn send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> Resp {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    Resp {
+        status,
+        headers,
+        body,
     }
 }

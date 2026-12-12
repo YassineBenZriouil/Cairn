@@ -481,36 +481,33 @@ impl GitHubBackend {
 #[async_trait]
 impl Backend for GitHubBackend {
     async fn list_branches(&self, prefix: &str) -> BackendResult<Vec<String>> {
-        let mut out = Vec::new();
-        let mut page = 1;
-        loop {
-            let path = format!(
-                "{}/git/matching-refs/heads/{}?per_page=100&page={page}",
-                self.repo_path(),
-                encode_path(prefix)
-            );
-            let resp = self.rest(Method::GET, &path, None).await?;
-            if !resp.status.is_success() {
-                return Err(map_status(
-                    resp.status,
-                    &resp.headers,
-                    &resp.body,
-                    "matching-refs",
-                ));
-            }
-            let refs = resp.body.as_array().cloned().unwrap_or_default();
-            let full_prefix = format!("refs/heads/{prefix}");
-            out.extend(refs.iter().filter_map(|r| {
+        // `matching-refs` is not paginated: it ignores `per_page`/`page` and returns
+        // every match in one response, so it is fetched exactly once.
+        let path = format!(
+            "{}/git/matching-refs/heads/{}",
+            self.repo_path(),
+            encode_path(prefix)
+        );
+        let resp = self.rest(Method::GET, &path, None).await?;
+        if !resp.status.is_success() {
+            return Err(map_status(
+                resp.status,
+                &resp.headers,
+                &resp.body,
+                "matching-refs",
+            ));
+        }
+        let refs = resp.body.as_array().cloned().unwrap_or_default();
+        let full_prefix = format!("refs/heads/{prefix}");
+        let mut out: Vec<String> = refs
+            .iter()
+            .filter_map(|r| {
                 r["ref"]
                     .as_str()
                     .and_then(|s| s.strip_prefix(&full_prefix))
                     .map(str::to_string)
-            }));
-            if refs.len() < 100 {
-                break;
-            }
-            page += 1;
-        }
+            })
+            .collect();
         out.sort();
         Ok(out)
     }
@@ -1010,9 +1007,19 @@ pub(crate) fn map_status(
     what: &str,
 ) -> BackendError {
     let msg = message_of(body);
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        == Some("0");
+    // GitHub sends `x-ratelimit-reset` on every response; it only says when to retry
+    // once the primary limit is exhausted. A secondary limit without `retry-after`
+    // means "wait at least a minute", which the API layer's default covers.
     let retry_after = header_secs(headers, "retry-after")
         .map(Duration::from_secs)
         .or_else(|| {
+            if !exhausted {
+                return None;
+            }
             let reset = header_secs(headers, "x-ratelimit-reset")?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
             Some(Duration::from_secs(reset.saturating_sub(now).max(1)))
@@ -1021,10 +1028,6 @@ pub(crate) fn map_status(
     match status.as_u16() {
         401 => BackendError::Auth(format!("{what}: bad or expired credentials")),
         403 | 429 => {
-            let exhausted = headers
-                .get("x-ratelimit-remaining")
-                .and_then(|v| v.to_str().ok())
-                == Some("0");
             if status.as_u16() == 429
                 || exhausted
                 || lower.contains("rate limit")

@@ -29,7 +29,7 @@ pub mod query;
 pub mod schema;
 
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -679,7 +679,12 @@ impl Store {
                 return Ok(view(&doc, entries.len()));
             }
             if let Some(s) = &schema {
-                self.check_scan_size(collection, entries.len())?;
+                self.check_scan_size(
+                    collection,
+                    entries.len(),
+                    "a schema change checks every record and scans",
+                    "",
+                )?;
                 let existing = self.load_records(collection, &entries).await?;
                 let mut problems = Vec::new();
                 for (rec, _) in &existing {
@@ -730,6 +735,10 @@ impl Store {
 
     /// Delete a collection: every record and its configuration, in one commit.
     /// Returns how many records were deleted.
+    /// Delete a collection: its records, then its schema. Up to [`DELETE_CHUNK`] records
+    /// go per commit, each commit through the compare-and-swap loop, so a large
+    /// collection never needs one oversized commit. If a request fails midway, every
+    /// commit made so far stands and repeating the request continues the delete.
     pub async fn delete_collection(
         &self,
         app: &str,
@@ -738,28 +747,63 @@ impl Store {
     ) -> ApiResult<usize> {
         names::validate_app(app)?;
         names::validate_collection(collection)?;
+        let mut deleted = 0;
+        let mut steps = 0;
+        loop {
+            let (n, done) = self
+                .delete_collection_step(app, collection, ctx, steps > 0)
+                .await?;
+            deleted += n;
+            steps += 1;
+            if done {
+                return Ok(deleted);
+            }
+        }
+    }
+
+    /// One commit of a collection delete. Returns how many records it deleted and
+    /// whether the collection is now gone. `continuing`: earlier steps deleted records.
+    async fn delete_collection_step(
+        &self,
+        app: &str,
+        collection: &str,
+        ctx: &Ctx,
+        continuing: bool,
+    ) -> ApiResult<(usize, bool)> {
         let branch = self.branch(app);
-        let mut deleted_earlier: Option<usize> = None;
+        // The record ids and finality of the last attempt, whose commit may have landed.
+        let mut previous: Option<(Vec<String>, bool)> = None;
         for attempt in 0..self.cfg.limits.max_commit_attempts {
             let (snap, mut doc) = self.snapshot_app(app, &[APP_DOC.to_string()]).await?;
             // Listed at the snapshot's head: exactly the files this commit may delete.
             let entries = self.record_entries_at(app, &snap.head, collection).await?;
-            let had_config = doc.collections.remove(collection).is_some();
-            let deleted = entries.len();
-            if deleted == 0 && !had_config {
-                // After a failed attempt, an already-empty collection means it is gone:
-                // our earlier commit landed, or another request deleted it.
-                if let Some(n) = deleted_earlier {
-                    return Ok(n);
+            if let Some((ids, last)) = &previous {
+                let present: HashSet<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+                let landed = ids.iter().all(|id| !present.contains(id.as_str()))
+                    && (!*last || !doc.collections.contains_key(collection));
+                if landed {
+                    return Ok((ids.len(), *last));
+                }
+            }
+            let last = entries.len() <= DELETE_CHUNK;
+            let had_config = last && doc.collections.remove(collection).is_some();
+            if entries.is_empty() && !had_config {
+                if continuing {
+                    return Ok((0, true));
                 }
                 return Err(ApiError::not_found(
                     "collection_not_found",
                     format!("Collection '{collection}' has no records and no schema"),
                 ));
             }
-            let mut changes: Vec<Change> = entries
+            let ids: Vec<String> = entries
+                .into_iter()
+                .take(DELETE_CHUNK)
+                .map(|(id, _)| id)
+                .collect();
+            let mut changes: Vec<Change> = ids
                 .iter()
-                .map(|(id, _)| Change::Delete {
+                .map(|id| Change::Delete {
                     path: names::record_path(collection, id),
                 })
                 .collect();
@@ -770,19 +814,23 @@ impl Store {
                     text: doc.to_text(),
                 });
             }
-            let msg = commit_message(
-                app,
-                &format!("delete collection {collection} ({deleted} records)"),
-                ctx,
-            );
+            let summary = if last && !continuing {
+                format!("delete collection {collection} ({} records)", ids.len())
+            } else {
+                format!(
+                    "delete collection {collection} (part: {} records)",
+                    ids.len()
+                )
+            };
+            let msg = commit_message(app, &summary, ctx);
             match self
                 .backend
                 .commit(&branch, &snap.head, &changes, &msg)
                 .await
             {
-                Ok(_) => return Ok(deleted),
+                Ok(_) => return Ok((ids.len(), last)),
                 Err(e) => {
-                    deleted_earlier = Some(deleted);
+                    previous = Some((ids, last));
                     self.after_failed_commit(app, e, attempt).await?
                 }
             }
@@ -823,14 +871,22 @@ impl Store {
         }
     }
 
-    fn check_scan_size(&self, collection: &str, records: usize) -> ApiResult<()> {
-        if records > self.cfg.limits.max_scan {
+    /// Refuse an operation that reads every record of a collection past `max_scan`.
+    /// `scan` says what scans, `advice` (if any) what to do instead.
+    fn check_scan_size(
+        &self,
+        collection: &str,
+        records: usize,
+        scan: &str,
+        advice: &str,
+    ) -> ApiResult<()> {
+        let max = self.cfg.limits.max_scan;
+        if records > max {
             return Err(ApiError::new(
                 axum::http::StatusCode::UNPROCESSABLE_ENTITY,
                 "query_too_large",
                 format!(
-                    "Collection '{collection}' has {records} records; operations that read every record scan at most {}. Page by id instead.",
-                    self.cfg.limits.max_scan
+                    "Collection '{collection}' has {records} records; {scan} at most {max}.{advice}"
                 ),
             ));
         }
@@ -934,7 +990,12 @@ impl Store {
             });
         }
 
-        self.check_scan_size(collection, entries.len())?;
+        self.check_scan_size(
+            collection,
+            entries.len(),
+            "queries that filter or sort by data scan",
+            " Page by id instead.",
+        )?;
         let mut matching: Vec<(RecordFile, String)> = self
             .load_records(collection, &entries)
             .await?
@@ -1353,6 +1414,9 @@ fn carries_write_id(files: &HashMap<String, Option<Blob>>, write_id: &str) -> bo
             })
     })
 }
+
+/// Most record files one commit of a collection delete removes.
+const DELETE_CHUNK: usize = 1000;
 
 fn op_id(op: &Op) -> &str {
     match op {

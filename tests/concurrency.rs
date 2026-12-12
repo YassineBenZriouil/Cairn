@@ -1213,3 +1213,76 @@ async fn a_record_landing_during_a_collection_delete_is_deleted_too() {
             .all(|p| !p.starts_with("tmp/"))
     );
 }
+
+/// `n` records stored in `collection` by another writer, in one commit.
+fn seed(mem: &MemoryBackend, branch: &str, collection: &str, n: usize) {
+    let changes: Vec<Change> = (0..n)
+        .map(|i| Change::Put {
+            path: format!("{collection}/r{i:05}.json"),
+            text: created_elsewhere(&format!("r{i:05}"), json!({ "i": i })),
+        })
+        .collect();
+    mem.external_commit(branch, &changes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_large_collection_is_deleted_in_chunks_counting_a_chunk_whose_response_was_lost() {
+    let (t, hooked) = harness(6);
+    let key = t.create_app("shop").await;
+    let schema = json!({ "schema": { "type": "object" } });
+    t.put("/v1/shop/_collections/big", &key, schema).await;
+    seed(&t.backend, "apps/shop", "big", 2500);
+    let commits = t.backend.commit_count("apps/shop");
+    // The first chunk lands but its response is lost.
+    hooked.before_next_commit(|mem, branch, changes| mem.external_commit(branch, changes));
+    let r = t
+        .delete("/v1/shop/_collections/big?confirm=big", &key)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["recordsDeleted"], 2500);
+    assert!(
+        t.backend
+            .raw_files("apps/shop")
+            .keys()
+            .all(|p| !p.starts_with("big/"))
+    );
+    let app = t.backend.raw_file("apps/shop", "_app.json").unwrap();
+    assert!(
+        !app.contains("\"big\""),
+        "the schema went with the last chunk"
+    );
+    assert_eq!(
+        t.backend.commit_count("apps/shop"),
+        commits + 3,
+        "1,000 + 1,000 + 500"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_collection_delete_that_fails_midway_continues_when_repeated() {
+    let (t, hooked) = harness(6);
+    let key = t.create_app("shop").await;
+    seed(&t.backend, "apps/shop", "big", 2500);
+    hooked.before_next_commit(|_, _, _| {});
+    hooked.before_next_commit(|mem, _, _| {
+        mem.inject_fault(BOp::Commit, BackendError::Unavailable("network".into()))
+    });
+    let r = t
+        .delete("/v1/shop/_collections/big?confirm=big", &key)
+        .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    let left = |t: &TestApp| {
+        t.backend
+            .raw_files("apps/shop")
+            .keys()
+            .filter(|p| p.starts_with("big/"))
+            .count()
+    };
+    assert_eq!(left(&t), 1500, "the first commit stands");
+    let r = t
+        .delete("/v1/shop/_collections/big?confirm=big", &key)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["recordsDeleted"], 1500);
+    assert_eq!(left(&t), 0);
+}

@@ -84,7 +84,7 @@ Every change to an existing application runs the same compare-and-swap loop. `St
    ```
    cairn(shop): patch products/sku-42
 
-   Actor: key:27f5b6e4ab151405
+   Actor: key:1a2b3c4d5e6f7a8b
    Request: 2ce5fcde65c5cf7a
    ```
 

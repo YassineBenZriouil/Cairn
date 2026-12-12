@@ -322,7 +322,7 @@ The data repository is the database, the backup and the audit log at once.
   ```
   cairn(shop): patch products/sku-42
 
-  Actor: key:27f5b6e4ab151405
+  Actor: key:1a2b3c4d5e6f7a8b
   Request: 2ce5fcde65c5cf7a
   ```
 
@@ -349,7 +349,7 @@ git clone https://github.com/your-user/cairn-data.git && cd cairn-data
 git log --format='%h %ad %s' --date=iso origin/apps/shop                  # every change to "shop"
 git log --format='%h %ad %s' --date=iso origin/apps/shop -- products/sku-42.json   # one record
 git log --all --grep='Request: 2ce5fcde65c5cf7a'                          # what one request changed
-git log --format='%h %s' --grep='Actor: key:27f5b6e4ab151405' origin/apps/shop     # what one key changed
+git log --format='%h %s' --grep='Actor: key:1a2b3c4d5e6f7a8b' origin/apps/shop     # what one key changed
 ```
 
 These commands read the application branches without checking them out. Record ids are case-sensitive, so a branch can hold `A.json` and `a.json` side by side; checking it out on a case-insensitive file system (the default on macOS and Windows) makes the two collide. A mirror clone, as above, checks nothing out and is unaffected.

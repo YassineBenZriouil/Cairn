@@ -427,12 +427,12 @@ curl -X POST "$CAIRN_URL/v1/admin/apps" \
       "keyCount": 1
     },
     "key": {
-      "id": "27f5b6e4ab151405",
+      "id": "1a2b3c4d5e6f7a8b",
       "name": "default",
       "permissions": ["admin"],
       "createdAt": "2026-12-12T18:06:03.411Z",
       "active": true,
-      "secret": "ck_27f5b6e4ab151405_ZUDd5-DskBamx0OsqDSdsJdq_ImKe6aN7qk9emzD15I"
+      "secret": "ck_1a2b3c4d5e6f7a8b_EXAMPLEexampleEXAMPLEexampleEXAMPLEexample0"
     }
   }
 }
@@ -516,9 +516,9 @@ curl "$CAIRN_URL/v1/shop/_keys" -H "Authorization: Bearer $CAIRN_KEY"
 ```json
 {
   "data": [
-    { "id": "27f5b6e4ab151405", "name": "default", "permissions": ["admin"], "createdAt": "2026-12-12T18:06:03.411Z", "active": true },
+    { "id": "1a2b3c4d5e6f7a8b", "name": "default", "permissions": ["admin"], "createdAt": "2026-12-12T18:06:03.411Z", "active": true },
     {
-      "id": "d813e1e85f5295c9",
+      "id": "9f8e7d6c5b4a3f2e",
       "name": "orders-reader",
       "permissions": ["read"],
       "collections": ["orders"],
@@ -556,14 +556,14 @@ curl -X POST "$CAIRN_URL/v1/shop/_keys" \
 ```json
 {
   "data": {
-    "id": "d813e1e85f5295c9",
+    "id": "9f8e7d6c5b4a3f2e",
     "name": "orders-reader",
     "permissions": ["read"],
     "collections": ["orders"],
     "createdAt": "2026-12-12T18:06:40.149Z",
     "expiresAt": "2027-06-30T00:00:00Z",
     "active": true,
-    "secret": "ck_d813e1e85f5295c9_fy-bQxJmgNIKSp05bXdIt8VCWmcBim-9idlXs3csy_c"
+    "secret": "ck_9f8e7d6c5b4a3f2e_EXAMPLEexampleEXAMPLEexampleEXAMPLEexample1"
   }
 }
 ```
@@ -577,13 +577,13 @@ Errors: `400 invalid_request` (empty name, no permission, unknown permission, em
 Revokes a key. Needs `admin` on the whole application. The key stays listed, with `revokedAt` and `"active": false`. Revoking a revoked key changes nothing (no commit) and returns it again. A key may revoke itself.
 
 ```sh
-curl -X DELETE "$CAIRN_URL/v1/shop/_keys/d813e1e85f5295c9" -H "Authorization: Bearer $CAIRN_KEY"
+curl -X DELETE "$CAIRN_URL/v1/shop/_keys/9f8e7d6c5b4a3f2e" -H "Authorization: Bearer $CAIRN_KEY"
 ```
 
 ```json
 {
   "data": {
-    "id": "d813e1e85f5295c9",
+    "id": "9f8e7d6c5b4a3f2e",
     "name": "orders-reader",
     "permissions": ["read"],
     "collections": ["orders"],
@@ -866,12 +866,12 @@ curl "$CAIRN_URL/v1/shop/products/sku-42/_history?limit=2" -H "Authorization: Be
   "data": [
     {
       "oid": "90871c256f75ce1c9cd04a1e297d354381d0425f",
-      "message": "cairn(shop): patch products/sku-42\n\nActor: key:27f5b6e4ab151405\nRequest: 2ce5fcde65c5cf7a",
+      "message": "cairn(shop): patch products/sku-42\n\nActor: key:1a2b3c4d5e6f7a8b\nRequest: 2ce5fcde65c5cf7a",
       "timestamp": "2026-12-12T18:06:14Z"
     },
     {
       "oid": "4f1d7c0b2e9a8d6c5b4a39281706f5e4d3c2b1a0",
-      "message": "cairn(shop): put products/sku-42\n\nActor: key:27f5b6e4ab151405\nRequest: 7d1f0c2b9a8e4d63",
+      "message": "cairn(shop): put products/sku-42\n\nActor: key:1a2b3c4d5e6f7a8b\nRequest: 7d1f0c2b9a8e4d63",
       "timestamp": "2026-12-12T18:06:11Z"
     }
   ],

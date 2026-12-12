@@ -147,6 +147,12 @@ pub struct AppView {
 }
 
 impl AppDoc {
+    /// Keys that can still authenticate: neither revoked nor expired.
+    pub fn active_key_count(&self) -> usize {
+        let now = chrono::Utc::now();
+        self.keys.iter().filter(|k| k.is_active(&now)).count()
+    }
+
     pub fn view(&self, mut collections: Vec<String>) -> AppView {
         for c in self.collections.keys() {
             if !collections.contains(c) {
@@ -160,7 +166,7 @@ impl AppDoc {
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
             collections,
-            key_count: self.keys.iter().filter(|k| k.revoked_at.is_none()).count(),
+            key_count: self.active_key_count(),
         }
     }
 

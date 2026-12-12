@@ -293,6 +293,9 @@ pub fn client_ip(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Report a rate budget in the response headers; a disabled limit (0) reports nothing.
 pub(crate) fn record_rate(limit: u32, remaining: u32) {
-    set_rate_headers(limit, remaining);
+    if limit > 0 {
+        set_rate_headers(limit, remaining);
+    }
 }

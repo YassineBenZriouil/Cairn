@@ -32,6 +32,8 @@ use super::{
     EntryKind, Freshness, Oid, Snapshot,
 };
 
+/// GitHub's contents API lists at most this many entries of a directory.
+const CONTENTS_LIST_CAP: usize = 1000;
 const API_VERSION: &str = "2022-11-28";
 const USER_AGENT: &str = concat!("cairn-db/", env!("CARGO_PKG_VERSION"));
 const BLOBS_PER_QUERY: usize = 100;
@@ -447,9 +449,9 @@ impl GitHubBackend {
             return Err(map_status(resp.status, &resp.headers, &resp.body, "tree"));
         }
         if resp.body["truncated"].as_bool() == Some(true) {
-            return Err(BackendError::TooLarge(
-                "directory has more entries than GitHub's tree API returns (100,000)".into(),
-            ));
+            return Err(BackendError::DirectoryTooLarge(format!(
+                "tree {sha} is truncated: more entries than GitHub's tree API returns (100,000)"
+            )));
         }
         let entries: Vec<Entry> = resp.body["tree"]
             .as_array()
@@ -479,12 +481,25 @@ impl GitHubBackend {
     }
 
     /// Walk from a root contents listing down to `dir` through sha-addressed trees.
-    async fn descend(&self, root: &Value, dir: &str) -> BackendResult<Option<Vec<Entry>>> {
-        let mut entries: Arc<Vec<Entry>> = Arc::new(
-            root.as_array()
-                .map(|a| a.iter().filter_map(parse_contents_entry).collect())
-                .unwrap_or_default(),
-        );
+    /// Walk from a root listing (contents API) down to `dir`. `rev` names the same
+    /// root for git: `refs/heads/<branch>` or a commit oid.
+    async fn descend(
+        &self,
+        rev: &str,
+        root: &Value,
+        dir: &str,
+    ) -> BackendResult<Option<Vec<Entry>>> {
+        let listed = root.as_array().map_or(&[][..], Vec::as_slice);
+        let mut entries: Arc<Vec<Entry>> = if listed.len() >= CONTENTS_LIST_CAP {
+            // The contents API silently stops at 1,000 entries: read the whole root
+            // tree instead, so no collection past the first thousand goes missing.
+            match self.root_tree(rev).await? {
+                Some(oid) => self.tree(&oid).await?,
+                None => return Ok(None),
+            }
+        } else {
+            Arc::new(listed.iter().filter_map(parse_contents_entry).collect())
+        };
         if dir.is_empty() {
             return Ok(Some((*entries).clone()));
         }
@@ -498,6 +513,16 @@ impl GitHubBackend {
             entries = self.tree(&next.oid.clone()).await?;
         }
         Ok(Some((*entries).clone()))
+    }
+
+    /// The oid of the root tree of `rev`, or `None` if `rev` does not resolve.
+    async fn root_tree(&self, rev: &str) -> BackendResult<Option<Oid>> {
+        let query = "query($owner: String!, $name: String!, $rev: String!) { repository(owner: $owner, name: $name) { object(expression: $rev) { ... on Commit { tree { oid } } } } }";
+        let vars = json!({ "owner": self.cfg.owner, "name": self.cfg.repo, "rev": rev });
+        let data = self.graphql(query, vars, false).await?;
+        Ok(data["repository"]["object"]["tree"]["oid"]
+            .as_str()
+            .map(str::to_string))
     }
 
     fn cache_blob(&self, oid: &str, text: &str) {
@@ -777,7 +802,10 @@ impl Backend for GitHubBackend {
             .conditional_get(key, &self.contents_path(branch, ""), freshness)
             .await?
         {
-            Some(root) => self.descend(&root, dir).await,
+            Some(root) => {
+                self.descend(&format!("refs/heads/{branch}"), &root, dir)
+                    .await
+            }
             None => Ok(None),
         }
     }
@@ -790,7 +818,7 @@ impl Backend for GitHubBackend {
             .conditional_get(key, &self.contents_path(commit, ""), forever)
             .await?
         {
-            Some(root) => self.descend(&root, dir).await,
+            Some(root) => self.descend(commit, &root, dir).await,
             None => Ok(None),
         }
     }

@@ -391,3 +391,102 @@ async fn repeated_auth_failures_from_one_ip_are_throttled() {
         .await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn credentials_are_checked_before_the_body() {
+    let mut cfg = cairn::config::Config::for_tests();
+    cfg.rate.auth_failures_per_ip_per_min = 5;
+    let t = TestApp::with_config(cfg);
+    let key = t.create_app("shop").await;
+    let bad = "ck_0123456789abcdef_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let ip = [("x-real-ip", "203.0.113.7")];
+    // No body at all: answering 400 or 415 would let a caller without a key probe
+    // the route, and would not count against the address's failure budget.
+    for (method, uri) in [
+        ("POST", "/v1/shop/c"),
+        ("PUT", "/v1/shop/c/x"),
+        ("PATCH", "/v1/shop/c/x"),
+        ("POST", "/v1/shop/_batch"),
+        ("DELETE", "/v1/shop/c/x"),
+    ] {
+        let r = t.req(method, uri, Some(bad), None, &ip).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri}: {:?}",
+            r.body
+        );
+    }
+    let r = t.req("GET", "/v1/shop/c", Some(&key), None, &ip).await;
+    assert_eq!(
+        r.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "all five were counted"
+    );
+    // With a valid key the same request reaches body validation.
+    let r = t.req("POST", "/v1/shop/c", Some(&key), None, &[]).await;
+    assert!(r.status.is_client_error() && r.status != StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn refusals_name_the_permission_and_the_operation() {
+    let t = TestApp::new();
+    t.create_app("shop").await;
+    let reader = t.key("shop", &["read"], None).await;
+    let r = t
+        .post("/v1/shop/products", &reader, json!({ "a": 1 }))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.body["error"]["message"],
+        "This key does not have 'write' permission on collection 'products'"
+    );
+    // The first operation of a batch carries its index like every other one.
+    let r = t
+        .post(
+            "/v1/shop/_batch",
+            &reader,
+            json!({ "operations": [{ "op": "create", "collection": "products", "data": {} }] }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.body["error"]["details"]["operation"], 0);
+}
+
+#[tokio::test]
+async fn disabled_rate_limits_send_no_rate_headers() {
+    let mut cfg = cairn::config::Config::for_tests();
+    cfg.rate.per_key_per_min = 0;
+    let t = TestApp::with_config(cfg);
+    let key = t.create_app("shop").await;
+    let r = t.get("/v1/shop/c", &key).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.header("x-ratelimit-limit"), None);
+    assert_eq!(r.header("x-ratelimit-remaining"), None);
+}
+
+#[tokio::test]
+async fn expired_keys_do_not_count_as_active() {
+    use cairn::backend::Change;
+    let t = TestApp::new();
+    t.create_app("shop").await;
+    t.key("shop", &["read"], None).await;
+    let admin = t.admin.clone();
+    let count = |r: common::Resp| r.body["data"]["keyCount"].as_u64().unwrap();
+    let before = count(t.get("/v1/admin/apps/shop", &admin).await);
+    // Expire the second key in storage.
+    let text = t.backend.raw_file("apps/shop", "_app.json").unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    doc["keys"][1]["expiresAt"] = json!("2020-01-01T00:00:00Z");
+    t.backend.external_commit(
+        "apps/shop",
+        &[Change::Put {
+            path: "_app.json".into(),
+            text: serde_json::to_string_pretty(&doc).unwrap(),
+        }],
+    );
+    assert_eq!(
+        count(t.get("/v1/admin/apps/shop", &admin).await),
+        before - 1
+    );
+}

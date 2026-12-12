@@ -493,7 +493,7 @@ impl Store {
                         Err(ApiError::internal("Key id collision; retry the request"))
                     };
                 }
-                if doc.keys.iter().filter(|k| k.revoked_at.is_none()).count() >= 100 {
+                if doc.active_key_count() >= 100 {
                     return Err(ApiError::conflict(
                         "too_many_keys",
                         "An application can have at most 100 active keys",
@@ -860,6 +860,7 @@ impl Store {
     }
 
     pub async fn get_record(&self, app: &str, collection: &str, id: &str) -> ApiResult<RecordView> {
+        names::validate_app(app)?;
         names::validate_collection(collection)?;
         names::validate_record_id(id)?;
         let path = names::record_path(collection, id);
@@ -888,6 +889,7 @@ impl Store {
         collection: &str,
         q: &ListQuery,
     ) -> ApiResult<Page> {
+        names::validate_app(app)?;
         names::validate_collection(collection)?;
         let entries = self.record_entries(app, collection).await?;
 
@@ -975,6 +977,7 @@ impl Store {
         id: &str,
         limit: usize,
     ) -> ApiResult<Vec<CommitInfo>> {
+        names::validate_app(app)?;
         names::validate_collection(collection)?;
         names::validate_record_id(id)?;
         match self

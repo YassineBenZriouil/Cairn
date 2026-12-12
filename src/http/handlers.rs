@@ -31,6 +31,8 @@ enum Scope<'s> {
     Collection(&'s str),
     /// Any collection the key can see (the route filters its output).
     AnyCollection,
+    /// Authentication only: the route checks each operation itself (batch).
+    Operations,
 }
 
 /// Authenticate the caller and check they may exercise `perm` on `app` within `scope`.
@@ -87,14 +89,17 @@ async fn authorize_scope<'a>(
         (Some(a), Scope::App) => principal.allows(a, perm, None),
         (Some(a), Scope::Collection(c)) => principal.allows(a, perm, Some(c)),
         (Some(a), Scope::AnyCollection) => principal.allows_some_collection(a, perm),
+        // `authenticate` only returns the admin or a key of this application.
+        (Some(_), Scope::Operations) => true,
     };
     if !allowed {
-        let what = match scope {
-            Scope::Collection(c) => format!("'{}' on collection '{c}'", perm.as_str()),
-            _ => format!("'{}' on this application", perm.as_str()),
+        let on = match scope {
+            Scope::Collection(c) => format!("collection '{c}'"),
+            _ => "this application".to_string(),
         };
         return Err(ApiError::forbidden(format!(
-            "This key does not have {what} permission"
+            "This key does not have '{}' permission on {on}",
+            perm.as_str()
         )));
     }
     if let Principal::Key { key_id, .. } = &principal {
@@ -184,7 +189,7 @@ fn require_confirm(params: &HashMap<String, String>, expected: &str, what: &str)
             StatusCode::BAD_REQUEST,
             "confirmation_required",
             format!(
-                "Deleting a {what} cannot be undone through the API; repeat the request with ?confirm={expected}"
+                "Deleting {what} cannot be undone through the API; repeat the request with ?confirm={expected}"
             ),
         ))
     }
@@ -360,7 +365,7 @@ pub async fn delete_app(
     Query(params): Query<HashMap<String, String>>,
 ) -> Res {
     let (store, _) = authorize(&state, &headers, None, Permission::Admin, None).await?;
-    require_confirm(&params, &app, "application")?;
+    require_confirm(&params, &app, "an application")?;
     let tag = store.delete_app(&app).await?;
     Ok(data(
         StatusCode::OK,
@@ -530,7 +535,7 @@ pub async fn delete_collection(
         Some(&collection),
     )
     .await?;
-    require_confirm(&params, &collection, "collection")?;
+    require_confirm(&params, &collection, "a collection")?;
     charge_write(&state, store, &app)?;
     let n = store
         .delete_collection(&app, &collection, &ctx(&principal))
@@ -596,21 +601,18 @@ pub async fn get_record(
     Ok(record_response(StatusCode::OK, &record))
 }
 
-async fn write_one(state: &AppState, headers: &HeaderMap, app: &str, op: Op) -> ApiResult<Outcome> {
-    let collection = match &op {
-        Op::Create { collection, .. }
-        | Op::Put { collection, .. }
-        | Op::Patch { collection, .. }
-        | Op::Delete { collection, .. } => collection.clone(),
-    };
-    let (store, principal) = authorize(
-        state,
-        headers,
-        Some(app),
-        op.required_permission(),
-        Some(&collection),
-    )
-    .await?;
+/// One record write. The credential is checked before `op` reads the body or the
+/// precondition headers, so an unauthenticated request is a 401 whatever it carries.
+async fn write_one(
+    state: &AppState,
+    headers: &HeaderMap,
+    app: &str,
+    collection: &str,
+    perm: Permission,
+    op: impl FnOnce() -> ApiResult<Op>,
+) -> ApiResult<Outcome> {
+    let (store, principal) = authorize(state, headers, Some(app), perm, Some(collection)).await?;
+    let op = op()?;
     charge_write(state, store, app)?;
     let mut out = store.transact(app, vec![op], &ctx(&principal)).await?;
     Ok(out.remove(0))
@@ -622,15 +624,18 @@ pub async fn create_record(
     Path((app, collection)): Path<(String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> Res {
-    let data = json_body(&headers, body)?;
     let outcome = write_one(
         &state,
         &headers,
         &app,
-        Op::Create {
-            collection,
-            id: None,
-            data,
+        &collection,
+        Permission::Write,
+        || {
+            Ok(Op::Create {
+                collection: collection.clone(),
+                id: None,
+                data: json_body(&headers, body)?,
+            })
         },
     )
     .await?;
@@ -651,17 +656,19 @@ pub async fn put_record(
     Path((app, collection, id)): Path<(String, String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> Res {
-    let data = json_body(&headers, body)?;
-    let precondition = precondition(&headers)?;
     let outcome = write_one(
         &state,
         &headers,
         &app,
-        Op::Put {
-            collection,
-            id,
-            data,
-            precondition,
+        &collection,
+        Permission::Write,
+        || {
+            Ok(Op::Put {
+                data: json_body(&headers, body)?,
+                precondition: precondition(&headers)?,
+                collection: collection.clone(),
+                id,
+            })
         },
     )
     .await?;
@@ -684,17 +691,19 @@ pub async fn patch_record(
     Path((app, collection, id)): Path<(String, String, String)>,
     body: Result<Bytes, BytesRejection>,
 ) -> Res {
-    let patch = json_body(&headers, body)?;
-    let precondition = precondition(&headers)?;
     let outcome = write_one(
         &state,
         &headers,
         &app,
-        Op::Patch {
-            collection,
-            id,
-            patch,
-            precondition,
+        &collection,
+        Permission::Write,
+        || {
+            Ok(Op::Patch {
+                patch: json_body(&headers, body)?,
+                precondition: precondition(&headers)?,
+                collection: collection.clone(),
+                id,
+            })
         },
     )
     .await?;
@@ -709,15 +718,18 @@ pub async fn delete_record(
     headers: HeaderMap,
     Path((app, collection, id)): Path<(String, String, String)>,
 ) -> Res {
-    let precondition = precondition(&headers)?;
     write_one(
         &state,
         &headers,
         &app,
-        Op::Delete {
-            collection: collection.clone(),
-            id: id.clone(),
-            precondition,
+        &collection,
+        Permission::Delete,
+        || {
+            Ok(Op::Delete {
+                precondition: precondition(&headers)?,
+                collection: collection.clone(),
+                id: id.clone(),
+            })
         },
     )
     .await?;
@@ -785,6 +797,14 @@ pub async fn batch(
     Path(app): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Res {
+    let (store, principal) = authorize_scope(
+        &state,
+        &headers,
+        Some(&app),
+        Permission::Write,
+        Scope::Operations,
+    )
+    .await?;
     let b: BatchBody = typed_body(&headers, body)?;
     let mut ops = Vec::with_capacity(b.operations.len());
     let mut kinds = Vec::with_capacity(b.operations.len());
@@ -844,16 +864,7 @@ pub async fn batch(
             "A batch needs at least one operation",
         ));
     }
-    // Authenticate once (checking the first operation), then check every other operation.
-    let (store, principal) = authorize(
-        &state,
-        &headers,
-        Some(&app),
-        ops[0].required_permission(),
-        Some(op_collection(&ops[0])),
-    )
-    .await?;
-    for (i, op) in ops.iter().enumerate().skip(1) {
+    for (i, op) in ops.iter().enumerate() {
         let perm = op.required_permission();
         if !principal.allows(&app, perm, Some(op_collection(op))) {
             return Err(ApiError::forbidden(format!(

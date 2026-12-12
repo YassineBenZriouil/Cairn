@@ -205,7 +205,7 @@ impl MemoryBackend {
         let rec = CommitRec {
             oid: oid.clone(),
             message: message.to_string(),
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             changed,
             files: Arc::new(files),
         };
@@ -297,7 +297,8 @@ impl Backend for MemoryBackend {
                 commits: vec![CommitRec {
                     oid: oid.clone(),
                     message: message.to_string(),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    timestamp: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     changed,
                     files: Arc::new(map),
                 }],

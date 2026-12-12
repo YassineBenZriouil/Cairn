@@ -43,6 +43,9 @@ pub enum BackendError {
     /// The backend rejected the request as malformed.
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// A directory holds more entries than the backend can list.
+    #[error("directory too large: {0}")]
+    DirectoryTooLarge(String),
     /// Network failure, timeout or 5xx: safe to retry.
     #[error("unavailable: {0}")]
     Unavailable(String),

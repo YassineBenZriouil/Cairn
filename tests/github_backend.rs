@@ -1428,3 +1428,103 @@ async fn list_dir_at_reads_one_commit_and_never_revalidates_it() {
     }
     assert_eq!(gh.list_dir_at(HEAD, "orders").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn a_root_past_the_contents_api_cap_is_read_from_the_whole_tree() {
+    let (server, gh) = github().await;
+    // The contents API returns its first 1,000 entries and silently drops the rest.
+    let listed: Vec<Value> = (0..1000)
+        .map(|i| listing_entry(&format!("c{i:04}"), &sha(&format!("c{i}")), "dir"))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/contents/")))
+        .and(query_param("ref", "apps/shop"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(Value::Array(listed)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let root = sha("root-tree");
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .and(body_string_contains("object(expression: $rev)"))
+        .and(body_partial_json(
+            json!({ "variables": { "rev": "refs/heads/apps/shop" } }),
+        ))
+        .respond_with(graphql_data(
+            json!({ "repository": { "object": { "tree": { "oid": root } } } }),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut all: Vec<Value> = (0..1000)
+        .map(|i| tree_entry(&format!("c{i:04}"), &sha(&format!("c{i}")), "tree"))
+        .collect();
+    all.push(tree_entry("zeta", &sha("zeta"), "tree"));
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/trees/{root}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": root,
+            "url": format!("{API}/git/trees/{root}"),
+            "tree": all,
+            "truncated": false,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/trees/{}", sha("zeta"))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": sha("zeta"),
+            "url": format!("{API}/git/trees/{}", sha("zeta")),
+            "tree": [tree_entry("ada.json", &sha("ada"), "blob")],
+            "truncated": false,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let zeta = gh
+        .list_dir("apps/shop", "zeta", Freshness::Latest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        zeta,
+        vec![Entry {
+            name: "ada.json".into(),
+            oid: sha("ada"),
+            kind: EntryKind::File,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_tree_is_directory_too_large() {
+    let (server, gh) = github().await;
+    let users = sha("users-tree");
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/contents/")))
+        .and(query_param("ref", "apps/shop"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([listing_entry("users", &users, "dir")])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{REPO}/git/trees/{users}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": users,
+            "url": format!("{API}/git/trees/{users}"),
+            "tree": [],
+            "truncated": true,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = gh.list_dir("apps/shop", "users", Freshness::Latest).await;
+    assert!(
+        matches!(r, Err(BackendError::DirectoryTooLarge(_))),
+        "{r:?}"
+    );
+}

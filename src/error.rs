@@ -161,6 +161,14 @@ impl From<BackendError> for ApiError {
                 log_upstream("too_large", &msg);
                 Self::payload_too_large("The request is too large for the storage backend")
             }
+            BackendError::DirectoryTooLarge(msg) => {
+                log_upstream("directory_too_large", &msg);
+                Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "collection_too_large",
+                    "This collection holds more records than the storage backend can list (100,000)",
+                )
+            }
             BackendError::Invalid(msg) => {
                 log_upstream("invalid", &msg);
                 Self::new(

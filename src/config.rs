@@ -128,6 +128,27 @@ pub fn from_env() -> Result<Env, String> {
 }
 
 /// Parse configuration from any key lookup (the environment in production, a map in tests).
+/// `apps/`, `cairn/apps/`: non-empty segments of `[A-Za-z0-9_-]`, each ending in `/`.
+fn valid_branch_prefix(prefix: &str) -> bool {
+    prefix.strip_suffix('/').is_some_and(|p| {
+        p.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    })
+}
+
+/// GitHub.com serves GraphQL at `<api>/graphql`. GitHub Enterprise Server serves REST
+/// at `<host>/api/v3` and GraphQL at `<host>/api/graphql`.
+fn default_graphql_url(api: &str) -> String {
+    match api.strip_suffix("/api/v3") {
+        Some(host) => format!("{host}/api/graphql"),
+        None => format!("{api}/graphql"),
+    }
+}
+
 pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Env, String> {
     let var = |k: &str| {
         get(k)
@@ -218,30 +239,34 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Env, String> 
     }
 
     let mut rate = RateLimits::default();
-    rate.per_key_per_min = num(
+    let per_minute = |name: &str, default: u32, errors: &mut Vec<String>| {
+        let v = num(name, default as u64, errors);
+        u32::try_from(v).unwrap_or_else(|_| {
+            errors.push(format!("{name} must be at most {}", u32::MAX));
+            default
+        })
+    };
+    rate.per_key_per_min = per_minute(
         "CAIRN_RATE_PER_KEY_PER_MIN",
-        rate.per_key_per_min as u64,
+        rate.per_key_per_min,
         &mut errors,
-    ) as u32;
-    rate.writes_per_app_per_min = num(
+    );
+    rate.writes_per_app_per_min = per_minute(
         "CAIRN_RATE_WRITES_PER_APP_PER_MIN",
-        rate.writes_per_app_per_min as u64,
+        rate.writes_per_app_per_min,
         &mut errors,
-    ) as u32;
-    rate.auth_failures_per_ip_per_min = num(
+    );
+    rate.auth_failures_per_ip_per_min = per_minute(
         "CAIRN_RATE_AUTH_FAILURES_PER_IP_PER_MIN",
-        rate.auth_failures_per_ip_per_min as u64,
+        rate.auth_failures_per_ip_per_min,
         &mut errors,
-    ) as u32;
+    );
 
     let branch_prefix = var("CAIRN_BRANCH_PREFIX").unwrap_or_else(|| "apps/".into());
-    if !branch_prefix.ends_with('/')
-        || !branch_prefix
-            .trim_end_matches('/')
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        errors.push("CAIRN_BRANCH_PREFIX must look like 'apps/'".into());
+    if !valid_branch_prefix(&branch_prefix) {
+        errors.push(
+            "CAIRN_BRANCH_PREFIX must be one or more segments of letters, digits, '-' or '_', each ending in '/' (like 'apps/')".into(),
+        );
     }
 
     let cors_origins = var("CAIRN_CORS_ORIGINS")
@@ -271,8 +296,10 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Env, String> 
     );
     if let Some(api) = var("CAIRN_GITHUB_API_URL") {
         github.api_url = api.trim_end_matches('/').to_string();
-        github.graphql_url = var("CAIRN_GITHUB_GRAPHQL_URL")
-            .unwrap_or_else(|| format!("{}/graphql", github.api_url));
+        github.graphql_url = default_graphql_url(&github.api_url);
+    }
+    if let Some(graphql) = var("CAIRN_GITHUB_GRAPHQL_URL") {
+        github.graphql_url = graphql.trim_end_matches('/').to_string();
     }
     github.blob_cache_bytes = num(
         "CAIRN_BLOB_CACHE_BYTES",
@@ -302,6 +329,62 @@ mod tests {
 
     const ADMIN: &str = "a-very-long-admin-token-0123456789abcdef";
     const PEPPER: &str = "a-very-long-pepper-value-0123456789abcdef";
+
+    fn token_env(extra: &[(&str, &str)]) -> Result<Env, String> {
+        let mut pairs = vec![
+            ("CAIRN_ADMIN_TOKEN", ADMIN),
+            ("CAIRN_KEY_PEPPER", PEPPER),
+            ("CAIRN_GITHUB_REPO", "acme/cairn-data"),
+            ("CAIRN_GITHUB_TOKEN", "github_pat_x"),
+        ];
+        pairs.extend_from_slice(extra);
+        env(&pairs)
+    }
+
+    #[test]
+    fn branch_prefix_rules() {
+        assert!(valid_branch_prefix("apps/"));
+        assert!(valid_branch_prefix("cairn/apps-v2/"));
+        for bad in [
+            "", "/", "apps", "apps//", "/apps/", "ap ps/", "apps/../", "a.b/",
+        ] {
+            assert!(!valid_branch_prefix(bad), "{bad:?}");
+        }
+        let err = token_env(&[("CAIRN_BRANCH_PREFIX", "apps//")])
+            .err()
+            .unwrap();
+        assert!(err.contains("CAIRN_BRANCH_PREFIX"), "{err}");
+    }
+
+    #[test]
+    fn graphql_url_follows_the_api_url_unless_set() {
+        let gql = |extra: &[(&str, &str)]| token_env(extra).unwrap().github.graphql_url;
+        assert_eq!(gql(&[]), "https://api.github.com/graphql");
+        assert_eq!(
+            gql(&[("CAIRN_GITHUB_API_URL", "https://ghe.example.com/api/v3/")]),
+            "https://ghe.example.com/api/graphql"
+        );
+        assert_eq!(
+            gql(&[(
+                "CAIRN_GITHUB_GRAPHQL_URL",
+                "https://proxy.example.com/graphql"
+            )]),
+            "https://proxy.example.com/graphql"
+        );
+    }
+
+    #[test]
+    fn rate_limits_must_fit_without_wrapping() {
+        let err = token_env(&[("CAIRN_RATE_PER_KEY_PER_MIN", "4294967296")])
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("CAIRN_RATE_PER_KEY_PER_MIN must be at most"),
+            "{err}"
+        );
+        let ok = token_env(&[("CAIRN_RATE_PER_KEY_PER_MIN", "0")]).unwrap();
+        assert_eq!(ok.config.rate.per_key_per_min, 0);
+    }
 
     #[test]
     fn minimal_token_config() {

@@ -894,3 +894,57 @@ async fn application_document_changes_that_change_nothing_make_no_commit() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(t.backend.commit_count("apps/shop"), commits);
 }
+
+#[tokio::test]
+async fn names_are_validated_for_the_admin_token_too() {
+    let t = TestApp::new();
+    let admin = t.admin.clone();
+    for uri in [
+        "/v1/Bad.Name/c/x",
+        "/v1/Bad.Name/c",
+        "/v1/Bad.Name/c/x/_history",
+        "/v1/Bad.Name/_collections",
+        "/v1/Bad.Name/_collections/c",
+    ] {
+        let r = t.get(uri, &admin).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {:?}", r.body);
+        assert_eq!(r.code(), "invalid_name", "{uri}");
+    }
+    let r = t.delete("/v1/admin/apps/shop", &admin).await;
+    assert_eq!(r.code(), "confirmation_required");
+    assert!(
+        r.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Deleting an application cannot be undone"),
+        "{:?}",
+        r.body
+    );
+}
+
+#[tokio::test]
+async fn history_timestamps_are_utc_seconds() {
+    let t = TestApp::new();
+    let key = t.create_app("shop").await;
+    t.put("/v1/shop/c/x", &key, json!({ "n": 1 })).await;
+    let r = t.get("/v1/shop/c/x/_history", &key).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let ts = r.body["data"][0]["timestamp"].as_str().unwrap();
+    assert!(ts.len() == 20 && ts.ends_with('Z'), "{ts}");
+}
+
+#[tokio::test]
+async fn a_collection_too_large_to_list_is_reported_as_such() {
+    use cairn::backend::BackendError;
+    use cairn::backend::memory::Op as BOp;
+    let t = TestApp::new();
+    let key = t.create_app("shop").await;
+    t.backend.inject_fault(
+        BOp::ListDir,
+        BackendError::DirectoryTooLarge("tree 1234 is truncated".into()),
+    );
+    let r = t.get("/v1/shop/c", &key).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    assert_eq!(r.code(), "collection_too_large");
+    assert!(!r.body.to_string().contains("1234"), "no upstream detail");
+}

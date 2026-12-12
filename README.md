@@ -1,5 +1,7 @@
 # Cairn
 
+**[Website](https://ybz-cairn.vercel.app)** · [API](docs/API.md) · [Deploy](docs/DEPLOY.md) · [Architecture](docs/ARCHITECTURE.md)
+
 Cairn is a JSON document database that runs as one Rust function on Vercel and keeps all its data in a private GitHub repository. There is no database server to run or pay for. Applications use a REST API with API keys. Every application lives on its own git branch, every record is one JSON file, and every write is a git commit. The whole history of your data is therefore yours to inspect, back up and restore with ordinary git tools. Cairn suits small applications, prototypes, configuration and content that need durable, auditable storage with nothing to operate.
 
 ## Features
@@ -20,6 +22,8 @@ Cairn is a JSON document database that runs as one Rust function on Vercel and k
 - **Hosting.** Runs on Vercel's Hobby plan. A dependency-free TypeScript client is in [`clients/typescript`](clients/typescript).
 
 ## Quick start
+
+To see Cairn working first, try the live demo on the website: [ybz-cairn.vercel.app](https://ybz-cairn.vercel.app).
 
 You need a GitHub account, a Vercel account, the [Vercel CLI](https://vercel.com/docs/cli), `openssl` and `jq`. [docs/DEPLOY.md](docs/DEPLOY.md) explains each step in detail.
 

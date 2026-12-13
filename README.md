@@ -4,6 +4,29 @@
 
 Cairn is a JSON document database that runs as one Rust function on Vercel and keeps all its data in a private GitHub repository. There is no database server to run or pay for. Applications use a REST API with API keys. Every application lives on its own git branch, every record is one JSON file, and every write is a git commit. The whole history of your data is therefore yours to inspect, back up and restore with ordinary git tools. Cairn suits small applications, prototypes, configuration and content that need durable, auditable storage with nothing to operate.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/media/hero-light.png">
+  <img alt="A record from the live demo application, as Cairn returns it" src="docs/media/hero-dark.png" width="100%">
+</picture>
+
+## Demo
+
+![Requests to the live Cairn API and the website's demo proxy, with their real JSON responses](docs/media/demo.gif)
+
+The same recording as video: [demo.mp4](docs/media/demo.mp4). Every URL in it is real: open [ybz-cairn-api.vercel.app/v1/health](https://ybz-cairn-api.vercel.app/v1/health) or [ybz-cairn.vercel.app/api/demo/elements/carbon](https://ybz-cairn.vercel.app/api/demo/elements/carbon) in a browser.
+
+## Website
+
+<p>
+  <img alt="Cairn website, dark theme" src="docs/media/landing-dark.png" width="49%">
+  <img alt="Cairn website, light theme" src="docs/media/landing-light.png" width="49%">
+</p>
+<p>
+  <img alt="The live demo on the Cairn website, dark theme" src="docs/media/landing-demo-dark.png" width="49%">
+  <img alt="The live demo on the Cairn website, light theme" src="docs/media/landing-demo-light.png" width="49%">
+</p>
+
 ## Features
 
 - **API.** A REST API under `/v1`, with a uniform JSON envelope, stable error codes and request ids.

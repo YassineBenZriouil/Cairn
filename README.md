@@ -14,7 +14,7 @@ Cairn is a JSON document database that runs as one Rust function on Vercel and k
 
 ![Requests to the live Cairn API and the website's demo proxy, with their real JSON responses](docs/media/demo.gif)
 
-The same recording as video: [demo.mp4](docs/media/demo.mp4). Every URL in it is real: open [cairn-api.benzriouil.com/v1/health](https://cairn-api.benzriouil.com/v1/health) or [cairn.benzriouil.com/api/demo/elements/carbon](https://cairn.benzriouil.com/api/demo/elements/carbon) in a browser.
+The same recording as video: [demo.mp4](docs/media/demo.mp4). It was recorded before Cairn moved to benzriouil.com, so the addresses in it no longer work. To see live responses, open [cairn-api.benzriouil.com/v1/health](https://cairn-api.benzriouil.com/v1/health) or [cairn.benzriouil.com/api/demo/elements/carbon](https://cairn.benzriouil.com/api/demo/elements/carbon) in a browser.
 
 ## Website
 

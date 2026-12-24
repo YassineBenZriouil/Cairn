@@ -1,6 +1,6 @@
 # Cairn
 
-**[Website](https://ybz-cairn.vercel.app)** · [API](docs/API.md) · [Deploy](docs/DEPLOY.md) · [Architecture](docs/ARCHITECTURE.md)
+**[Website](https://cairn.benzriouil.com)** · [API](docs/API.md) · [Deploy](docs/DEPLOY.md) · [Architecture](docs/ARCHITECTURE.md)
 
 Cairn is a JSON document database that runs as one Rust function on Vercel and keeps all its data in a private GitHub repository. There is no database server to run or pay for. Applications use a REST API with API keys. Every application lives on its own git branch, every record is one JSON file, and every write is a git commit. The whole history of your data is therefore yours to inspect, back up and restore with ordinary git tools. Cairn suits small applications, prototypes, configuration and content that need durable, auditable storage with nothing to operate.
 
@@ -14,7 +14,7 @@ Cairn is a JSON document database that runs as one Rust function on Vercel and k
 
 ![Requests to the live Cairn API and the website's demo proxy, with their real JSON responses](docs/media/demo.gif)
 
-The same recording as video: [demo.mp4](docs/media/demo.mp4). Every URL in it is real: open [ybz-cairn-api.vercel.app/v1/health](https://ybz-cairn-api.vercel.app/v1/health) or [ybz-cairn.vercel.app/api/demo/elements/carbon](https://ybz-cairn.vercel.app/api/demo/elements/carbon) in a browser.
+The same recording as video: [demo.mp4](docs/media/demo.mp4). Every URL in it is real: open [cairn-api.benzriouil.com/v1/health](https://cairn-api.benzriouil.com/v1/health) or [cairn.benzriouil.com/api/demo/elements/carbon](https://cairn.benzriouil.com/api/demo/elements/carbon) in a browser.
 
 ## Website
 
@@ -46,7 +46,7 @@ The same recording as video: [demo.mp4](docs/media/demo.mp4). Every URL in it is
 
 ## Quick start
 
-To see Cairn working first, try the live demo on the website: [ybz-cairn.vercel.app](https://ybz-cairn.vercel.app).
+To see Cairn working first, try the live demo on the website: [cairn.benzriouil.com](https://cairn.benzriouil.com).
 
 You need a GitHub account, a Vercel account, the [Vercel CLI](https://vercel.com/docs/cli), `openssl` and `jq`. [docs/DEPLOY.md](docs/DEPLOY.md) explains each step in detail.
 
